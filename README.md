@@ -52,7 +52,9 @@ Every 10 seconds, and at login:
 - Two relaunches in five minutes that did not keep the port: stop and log.
 
 Measured: Dia opened without the flag came back with the port in 9 s, tabs restored, the
-frontmost app unchanged.
+frontmost app unchanged. The Dock launcher (`chrome-agent-mcp dock`) avoids even that restart
+when Dia is opened from the Dock or Spotlight; a link opened while Dia is closed, or Dia's own
+login item, still goes through the watcher.
 
 ## What the code enforces
 
@@ -81,6 +83,7 @@ dialog. The port listens on `127.0.0.1` only, so nothing outside the Mac reaches
 | `chrome-agent-mcp status` | port, Dia and its flag, watcher, MCP registration |
 | `chrome-agent-mcp dia --now` | relaunch Dia with the port now |
 | `chrome-agent-mcp dia-watch` | one watcher tick (what launchd runs) |
+| `chrome-agent-mcp dock` | builds `~/Applications/Dia Debug.app` (Dia's icon) and pins it in the Dock: opens Dia with the port, or only brings it forward when it already runs |
 | `chrome-agent-mcp install` / `uninstall` | watcher, MCP entry, skill link |
 
 Log: `~/Library/Logs/chrome-agent-mcp.log`. Port: `CHROME_AGENT_MCP_PORT` (default 9222).

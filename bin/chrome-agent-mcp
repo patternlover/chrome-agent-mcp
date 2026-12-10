@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { decide, findDia, hasPortFlag, launchdPlist, openArgs } from '../lib/dia.mjs';
 import { mcpArgs, resolvePort } from '../lib/flags.mjs';
 import { guardLine } from '../lib/guard.mjs';
+import { LAUNCHER_NAME, dockTileXml, launcherScript } from '../lib/dock.mjs';
 
 const require = createRequire(import.meta.url);
 const HOME = homedir();
@@ -210,6 +211,33 @@ function cmdUninstall() {
   return 0;
 }
 
+/**
+ * ~/Applications/Dia Debug.app: Dia's icon, opens Dia with the port (or only brings it forward
+ * when it already runs), pinned in the Dock. Rebuilt from scratch each time, idempotent.
+ */
+function cmdDock(port) {
+  const app = join(HOME, 'Applications', `${LAUNCHER_NAME}.app`);
+  const src = join(HOME, '.local', 'state', 'chrome-agent-mcp', 'launcher.applescript');
+  mkdirSync(dirname(src), { recursive: true });
+  writeFileSync(src, launcherScript(port));
+  rmSync(app, { recursive: true, force: true });
+  execFileSync('osacompile', ['-o', app, src]);
+  execFileSync('cp', ['/Applications/Dia.app/Contents/Resources/AppIcon.icns', join(app, 'Contents', 'Resources', 'applet.icns')]);
+  execFileSync('codesign', ['--force', '--deep', '--sign', '-', app]);
+  execFileSync('touch', [app]);
+  console.log(`launcher: ${app}`);
+
+  const dock = execFileSync('defaults', ['read', 'com.apple.dock', 'persistent-apps'], { encoding: 'utf8' });
+  if (dock.includes(encodeURI(app))) {
+    console.log('dock: already pinned');
+  } else {
+    execFileSync('defaults', ['write', 'com.apple.dock', 'persistent-apps', '-array-add', dockTileXml(app, LAUNCHER_NAME)]);
+    execFileSync('killall', ['Dock']);
+    console.log('dock: pinned (the Dock restarted)');
+  }
+  return 0;
+}
+
 function cmdMcp(port, rest) {
   const pkgPath = require.resolve('chrome-devtools-mcp/package.json');
   const pkg = require(pkgPath);
@@ -244,6 +272,7 @@ function usage() {
   chrome-agent-mcp status        port, Dia, watcher, MCP registration
   chrome-agent-mcp dia --now     relaunch Dia with the debug port now (tabs are restored)
   chrome-agent-mcp dia-watch     one watcher tick (launchd runs it every 10 s)
+  chrome-agent-mcp dock          Dock launcher "${LAUNCHER_NAME}": opens Dia with the port
   chrome-agent-mcp install       watcher in launchd, "${MCP_NAME}" in ~/.pi/agent/mcp.json, the skill link
   chrome-agent-mcp uninstall     the reverse
 
@@ -261,6 +290,8 @@ const code = await (cmd === 'help' || cmd === '--help'
       ? cmdDia(port, { force: rest.includes('--now') })
       : cmd === 'dia-watch'
         ? cmdDia(port, { force: false })
+        : cmd === 'dock'
+          ? cmdDock(port)
         : cmd === 'install'
           ? cmdInstall()
           : cmd === 'uninstall'
