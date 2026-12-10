@@ -71,6 +71,12 @@ banner — and groups it. The title is `[pi] ` + the herdr tab label of the sess
 name outside herdr), the color always grey, Dia's default. When pi closes the session's stdin the
 wrapper calls `piCollapse(title)`: the tabs stay, the group folds.
 
+Dia refuses `Extensions.triggerAction` on some tabs ("No action found for the provided extension
+id", measured 2026-12-10 on a Telegram and a Bitwarden tab), so the wrapper tries the tab of the
+new page first and then every other tab in turn. The `new_page` response is held until the tab is
+grouped; if grouping fails, a `WARNING: the tab is NOT in this session's group` line is appended to
+it, so the agent sees it instead of the error going only to stderr.
+
 Measured on Dia (Chromium 159), 2026-12-10: two new pages went into `[pi] dia_browser_unify`
 and the group was collapsed when the session ended. `Extensions.setStorageItems`
 answered "Extension not found" for an unpacked extension, which is why the channel is

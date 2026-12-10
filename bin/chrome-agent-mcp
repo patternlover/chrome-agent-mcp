@@ -13,7 +13,7 @@ import { decide, findDia, hasPortFlag, launchdPlist, openArgs } from '../lib/dia
 import { mcpArgs, resolvePort } from '../lib/flags.mjs';
 import { guardLine } from '../lib/guard.mjs';
 import { LAUNCHER_NAME, dockTileXml, launcherScript } from '../lib/dock.mjs';
-import { GROUP_COLOR, groupTitle, newPageRequest, newPageTargets, responseTo, sessionLabel } from '../lib/groups.mjs';
+import { GROUP_COLOR, groupTitle, newPageRequest, newPageTargets, responseTo, sessionLabel, withWarning } from '../lib/groups.mjs';
 import { callExtension, extensionId, listTargets } from '../lib/cdp.mjs';
 
 const require = createRequire(import.meta.url);
@@ -263,8 +263,10 @@ function cmdMcp(port, rest) {
   const child = spawn(process.execPath, [cli, ...mcpArgs({ port, home: HOME, rest })], { stdio: ['pipe', 'pipe', 'inherit'] });
   let stdinEnded = false;
   let finishing = Promise.resolve();
+  let output = Promise.resolve(); // stdout lines to pi, in order (see below)
   child.on('exit', async (code, signal) => {
     await finishing;
+    await output;
     process.exit(signal ? 1 : (code ?? 0));
   });
   const note = (line) => console.error(`[chrome-agent-mcp] ${line}`);
@@ -285,21 +287,33 @@ function cmdMcp(port, rest) {
     }
     return sessionLabel({ env: process.env, cwd: process.cwd(), herdrTab });
   };
+  // Returns the problems as text (empty when every new tab was grouped, or without the extension):
+  // the caller appends them to the new_page response, so the agent sees a tab left out of the group.
   const group = async (before) => {
     if (extId === undefined) extId = await extensionId(port).catch(() => null);
-    if (!extId) return;
+    if (!extId) return [];
     const name = label();
-    for (const target of newPageTargets(before, await listTargets(port))) {
-      const r = await callExtension(port, { extId, expression: `piGroup(${JSON.stringify(target.id)}, ${JSON.stringify(groupTitle(name))}, ${JSON.stringify(GROUP_COLOR)})` });
+    const problems = [];
+    const targets = newPageTargets(before, await listTargets(port));
+    const preferUrls = targets.map((t) => t.url);
+    for (const target of targets) {
+      const r = await callExtension(port, {
+        extId,
+        preferUrls,
+        expression: `piGroup(${JSON.stringify(target.id)}, ${JSON.stringify(groupTitle(name))}, ${JSON.stringify(GROUP_COLOR)})`,
+      }).catch((e) => ({ ok: false, error: e.message }));
       if (r?.ok) mine.push(target.id);
-      else note(`tab group: ${r?.error ?? 'no answer'}`);
+      else problems.push(`tab group ${groupTitle(name)}: ${r?.error ?? 'no answer'}`);
     }
+    return problems;
   };
   const collapse = async () => {
     if (!extId || !mine.length) return;
     await callExtension(port, { extId, expression: `piCollapse(${JSON.stringify(groupTitle(label()))})` });
   };
 
+  // A new_page response is held until its tab is grouped, so a failure can be appended to it;
+  // the lines after it wait in order behind it.
   let out = '';
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk) => {
@@ -308,13 +322,25 @@ function cmdMcp(port, rest) {
     while ((i = out.indexOf('\n')) >= 0) {
       const line = out.slice(0, i);
       out = out.slice(i + 1);
-      process.stdout.write(`${line}\n`);
+      let job = null;
       for (const [id, before] of pending) {
         const r = responseTo(line, id);
         if (!r) continue;
         pending.delete(id);
-        if (r.ok) grouping = grouping.then(() => group(before)).catch((e) => note(`tab group: ${e.message}`));
+        if (r.ok) {
+          job = grouping.then(() => group(before)).catch((e) => [`tab group: ${e.message}`]);
+          grouping = job;
+        }
       }
+      output = output.then(async () => {
+        let text = line;
+        if (job) {
+          const problems = await job;
+          for (const p of problems) note(p);
+          if (problems.length) text = withWarning(line, `WARNING: the tab is NOT in this session's group. ${problems.join('; ')}`);
+        }
+        process.stdout.write(`${text}\n`);
+      });
     }
   });
 

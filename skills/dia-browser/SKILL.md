@@ -34,6 +34,8 @@ headers are redacted, uploads only from `~/Downloads`, `~/dev` and the temp dir.
 4. The tabs you open land in the tab group `[pi] <herdr tab name>` (by code, through the
    `pi tab groups` extension); at the end of the session the group is collapsed, not closed.
    A tab in **another** `[pi] …` group belongs to another session: do not touch it.
+   If a `new_page` response carries `WARNING: the tab is NOT in this session's group`, stop and
+   tell Edoardo with the error text: do not keep working in an ungrouped tab without saying so.
 5. Never bring a tab or the window to the front (`select_page` with `bringToFront`); if a page
    only works when visible, say so and ask.
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { GROUP_COLOR, groupTitle, newPageRequest, newPageTargets, responseTo, sessionLabel } from '../lib/groups.mjs';
+import { GROUP_COLOR, groupTitle, newPageRequest, newPageTargets, responseTo, sessionLabel, wakeCandidates, withWarning } from '../lib/groups.mjs';
 
 const herdr = (label) => JSON.stringify({ result: { tab: { label, tab_id: 'w22:t1' } } });
 
@@ -24,6 +24,29 @@ test('the new tab is the page target that was not there before', () => {
   const before = [{ id: 'A', type: 'page' }, { id: 'W', type: 'worker' }];
   const after = [...before, { id: 'B', type: 'page' }, { id: 'F', type: 'iframe' }];
   assert.deepEqual(newPageTargets(before, after).map((t) => t.id), ['B']);
+});
+
+test('the worker is woken on the new tab first, then on every other tab in turn', () => {
+  const tabs = [
+    { targetId: 'T1', url: 'https://web.telegram.org/k/' }, // Dia refuses the action here
+    { targetId: 'T2', url: 'dia://extensions' },
+    { targetId: 'T3', url: 'https://data-hub.storeis.tech/tables' },
+    { targetId: 'T4', url: 'https://www.rossignol.com/us-en/x.html' },
+  ];
+  assert.deepEqual(wakeCandidates(tabs, ['https://www.rossignol.com/us-en/x.html']).map((t) => t.targetId), ['T4', 'T1', 'T3', 'T2']);
+  // no preference: every http(s) tab before the rest, not only the first one
+  assert.deepEqual(wakeCandidates(tabs).map((t) => t.targetId), ['T1', 'T3', 'T4', 'T2']);
+  assert.deepEqual(wakeCandidates([]), []);
+});
+
+test('a tab left out of the group is reported in the new_page response', () => {
+  const line = JSON.stringify({ jsonrpc: '2.0', id: 5, result: { content: [{ type: 'text', text: '## Pages' }] } });
+  const m = JSON.parse(withWarning(line, 'WARNING: not grouped'));
+  assert.equal(m.id, 5);
+  assert.deepEqual(m.result.content.map((c) => c.text), ['## Pages', 'WARNING: not grouped']);
+  assert.equal(withWarning('noise', 'x'), 'noise');
+  const err = JSON.stringify({ id: 5, error: { message: 'boom' } });
+  assert.equal(withWarning(err, 'x'), err);
 });
 
 test('new_page requests and their responses are recognised', () => {
