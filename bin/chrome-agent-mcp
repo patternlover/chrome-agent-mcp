@@ -13,6 +13,8 @@ import { decide, findDia, hasPortFlag, launchdPlist, openArgs } from '../lib/dia
 import { mcpArgs, resolvePort } from '../lib/flags.mjs';
 import { guardLine } from '../lib/guard.mjs';
 import { LAUNCHER_NAME, dockTileXml, launcherScript } from '../lib/dock.mjs';
+import { colorFor, groupTitle, newPageRequest, newPageTargets, responseTo, sessionLabel } from '../lib/groups.mjs';
+import { callExtension, extensionId, listTargets } from '../lib/cdp.mjs';
 
 const require = createRequire(import.meta.url);
 const HOME = homedir();
@@ -74,6 +76,20 @@ function writeState(state) {
 /** SIGTERM is Chromium's graceful quit: the session is saved and the tabs come back. */
 async function relaunch(dia, port) {
   const wasFront = frontIsDia();
+  // Dia restores its tabs, but on 2026-12-10 a relaunch came back with 38 of 53: keep the list,
+  // when the running Dia has a debug port to read it from.
+  const oldPort = dia.command.match(/--remote-debugging-port=(\d+)/)?.[1];
+  if (oldPort) {
+    try {
+      const pages = (await listTargets(Number(oldPort))).filter((t) => t.type === 'page');
+      const file = join(dirname(STATE), `tabs-before-relaunch-${Date.now()}.txt`);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, pages.map((t) => `${t.title}\t${t.url}`).join('\n') + '\n');
+      log(`${pages.length} tabs saved in ${file}`);
+    } catch {
+      /* best effort */
+    }
+  }
   process.kill(dia.pid, 'SIGTERM');
   for (let i = 0; i < 40; i++) {
     try {
@@ -242,25 +258,93 @@ function cmdMcp(port, rest) {
   const pkgPath = require.resolve('chrome-devtools-mcp/package.json');
   const pkg = require(pkgPath);
   const cli = join(dirname(pkgPath), pkg.bin['chrome-devtools-mcp']);
-  // stdout and stderr go straight through; stdin passes the guard line by line.
-  const child = spawn(process.execPath, [cli, ...mcpArgs({ port, home: HOME, rest })], { stdio: ['pipe', 'inherit', 'inherit'] });
-  child.on('exit', (code, signal) => process.exit(signal ? 1 : (code ?? 0)));
+  // stdin passes the guard line by line, in order; stdout is parsed only to notice new_page
+  // results and forwarded untouched, so it stays pure JSON-RPC. Logs go to stderr.
+  const child = spawn(process.execPath, [cli, ...mcpArgs({ port, home: HOME, rest })], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let stdinEnded = false;
+  let finishing = Promise.resolve();
+  child.on('exit', async (code, signal) => {
+    await finishing;
+    process.exit(signal ? 1 : (code ?? 0));
+  });
+  const note = (line) => console.error(`[chrome-agent-mcp] ${line}`);
+
+  // Tab groups (optional: without the extension loaded, nothing happens).
+  const mine = [];
+  const pending = new Map(); // new_page request id -> targets before it
+  let grouping = Promise.resolve(); // groups in order; the final collapse waits for them
+  let extId;
+  const label = () => {
+    let herdrTab = '';
+    if (process.env.HERDR_TAB_ID) {
+      try {
+        herdrTab = execFileSync(process.env.HERDR_BIN_PATH || 'herdr', ['tab', 'get', process.env.HERDR_TAB_ID], { encoding: 'utf8', timeout: 2000 });
+      } catch {
+        /* herdr not reachable: the folder name */
+      }
+    }
+    return sessionLabel({ env: process.env, cwd: process.cwd(), herdrTab });
+  };
+  const group = async (before) => {
+    if (extId === undefined) extId = await extensionId(port).catch(() => null);
+    if (!extId) return;
+    const name = label();
+    for (const target of newPageTargets(before, await listTargets(port))) {
+      const r = await callExtension(port, { extId, expression: `piGroup(${JSON.stringify(target.id)}, ${JSON.stringify(groupTitle(name))}, ${JSON.stringify(colorFor(name))})` });
+      if (r?.ok) mine.push(target.id);
+      else note(`tab group: ${r?.error ?? 'no answer'}`);
+    }
+  };
+  const collapse = async () => {
+    if (!extId || !mine.length) return;
+    await callExtension(port, { extId, expression: `piCollapse(${JSON.stringify(groupTitle(label()))})` });
+  };
+
+  let out = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    out += chunk;
+    let i;
+    while ((i = out.indexOf('\n')) >= 0) {
+      const line = out.slice(0, i);
+      out = out.slice(i + 1);
+      process.stdout.write(`${line}\n`);
+      for (const [id, before] of pending) {
+        const r = responseTo(line, id);
+        if (!r) continue;
+        pending.delete(id);
+        if (r.ok) grouping = grouping.then(() => group(before)).catch((e) => note(`tab group: ${e.message}`));
+      }
+    }
+  });
+
   let buffer = '';
+  let chain = Promise.resolve();
+  const forward = (raw) => {
+    chain = chain.then(async () => {
+      const { line, changed } = guardLine(raw);
+      if (changed) note('select_page: bringToFront forced to false (Dia stays behind)');
+      const np = newPageRequest(line);
+      if (np) pending.set(np.id, await listTargets(port).catch(() => []));
+      child.stdin.write(`${line}\n`);
+    });
+  };
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', (chunk) => {
     buffer += chunk;
     let i;
     while ((i = buffer.indexOf('\n')) >= 0) {
-      const { line, changed } = guardLine(buffer.slice(0, i));
+      forward(buffer.slice(0, i));
       buffer = buffer.slice(i + 1);
-      if (changed) console.error('[chrome-agent-mcp] select_page: bringToFront forced to false (Dia stays behind)');
-      child.stdin.write(`${line}\n`);
     }
   });
-  // Closing stdin (pi ends the session) ends the child too.
+  // Closing stdin (pi ends the session): collapse this session's group, then end the child.
   process.stdin.on('end', () => {
-    if (buffer) child.stdin.write(guardLine(buffer).line);
-    child.stdin.end();
+    if (stdinEnded) return;
+    stdinEnded = true;
+    if (buffer) forward(buffer);
+    finishing = chain.then(() => grouping).then(() => collapse().catch((e) => note(`collapse: ${e.message}`)));
+    finishing.then(() => child.stdin.end());
   });
   return new Promise(() => {});
 }
@@ -276,7 +360,7 @@ function usage() {
   chrome-agent-mcp install       watcher in launchd, "${MCP_NAME}" in ~/.pi/agent/mcp.json, the skill link
   chrome-agent-mcp uninstall     the reverse
 
-  CHROME_AGENT_MCP_PORT   debug port (default 9222)`);
+  CHROME_AGENT_MCP_PORT   debug port (default ${port})`);
   return 0;
 }
 

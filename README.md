@@ -6,8 +6,9 @@ and one set of rules. It is one package with three parts:
 | part | what it does |
 | --- | --- |
 | the MCP server (`chrome-agent-mcp`, no arguments) | Google's [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp), pinned, attached to Dia's debug port with the flags in `lib/flags.mjs`, behind a guard (`lib/guard.mjs`) |
-| the watcher (`launchd`, every 10 s) | keeps Dia started with `--remote-debugging-port=9222` |
+| the watcher (`launchd`, every 10 s) | keeps Dia started with `--remote-debugging-port=9333` |
 | the skill (`skills/dia-browser`) | the rules an agent follows when it acts in the human's browser |
+| the extension (`extension/`, optional) | puts each session's tabs into a tab group `[pi] <herdr tab name>`, collapsed when the session ends |
 
 Verified on macOS 26.5, Dia 1.60.1 (Chromium 158), chrome-devtools-mcp 1.16.0, 2026-12-10.
 
@@ -56,9 +57,29 @@ frontmost app unchanged. The Dock launcher (`chrome-agent-mcp dock`) avoids even
 when Dia is opened from the Dock or Spotlight; a link opened while Dia is closed, or Dia's own
 login item, still goes through the watcher.
 
+## Tab groups per session
+
+CDP has no tab-group command (the whole protocol Dia exposes has none), so this part is an
+extension, loaded once by hand: `dia://extensions` -> Developer mode -> *Load unpacked* ->
+`extension/`. Without it everything else works and tabs are simply not grouped.
+
+After every successful `new_page` the wrapper finds the new page target, wakes the extension's
+service worker with `Extensions.triggerAction` (on a tab target; the action does nothing) and
+calls `piGroup(targetId, title, color)` in it with `Runtime.evaluate`. The worker maps the CDP
+target to a tab with `chrome.debugger.getTargets()` — a listing, no attach, so no debugging
+banner — and groups it. The title is `[pi] ` + the herdr tab label of the session (the folder
+name outside herdr), the color a stable hash of it. When pi closes the session's stdin the
+wrapper calls `piCollapse(title)`: the tabs stay, the group folds.
+
+Measured on Dia (Chromium 159), 2026-12-10: two new pages went into `[pi] dia_browser_unify`
+(blue), and the group was collapsed when the session ended. `Extensions.setStorageItems`
+answered "Extension not found" for an unpacked extension, which is why the channel is
+triggerAction + evaluate and not storage. No icon: the tab-group API has title and color only.
+
 ## What the code enforces
 
-- New tabs open in the background (`--backgroundNewPages`).
+- New tabs open in the background (`--backgroundNewPages`) and, with the extension, in the
+  session's tab group.
 - `select_page` with `bringToFront: true` is rewritten to `false` before it reaches the server:
   on macOS `Page.bringToFront` activates the whole app.
 - Every page tool needs a `pageId` (`--pageIdRouting`), so parallel sessions do not share a
@@ -86,7 +107,7 @@ dialog. The port listens on `127.0.0.1` only, so nothing outside the Mac reaches
 | `chrome-agent-mcp dock` | builds `~/Applications/Dia Debug.app` (Dia's icon) and pins it in the Dock: opens Dia with the port, or only brings it forward when it already runs |
 | `chrome-agent-mcp install` / `uninstall` | watcher, MCP entry, skill link |
 
-Log: `~/Library/Logs/chrome-agent-mcp.log`. Port: `CHROME_AGENT_MCP_PORT` (default 9222).
+Log: `~/Library/Logs/chrome-agent-mcp.log`. Port: `CHROME_AGENT_MCP_PORT` (default 9333, not the usual 9222: generic malware scans that one).
 
 From another machine the MCP travels over ssh like any stdio server:
 `ssh mac /opt/homebrew/bin/node ~/dev/chrome-agent-mcp/bin/chrome-agent-mcp`.

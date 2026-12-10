@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "pi tab groups",
+  "version": "0.2.0",
+  "description": "Puts the tabs an agent session opens into a tab group named after the session (chrome-agent-mcp).",
+  "minimum_chrome_version": "120",
+  "permissions": ["tabs", "tabGroups", "debugger"],
+  "action": { "default_title": "pi tab groups" },
+  "background": { "service_worker": "sw.js" }
+}

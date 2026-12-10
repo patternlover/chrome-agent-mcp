@@ -6,13 +6,13 @@ description: Use whenever a task needs Edoardo's real browser, Dia — a page he
 # Dia, the browser Edoardo works in
 
 One entity owns the agent-browser contract: the repo `~/dev/chrome-agent-mcp`. It runs Google's
-`chrome-devtools-mcp` (pinned) attached to Dia's debug port `127.0.0.1:9222`, and a launchd
+`chrome-devtools-mcp` (pinned) attached to Dia's debug port `127.0.0.1:9333`, and a launchd
 watcher keeps Dia started with that port. Verified on this Mac 2026-12-10 (Dia 1.60.1,
 Chromium 158): no consent dialog, all tabs visible, new tabs stay in the background, the
 window does not come forward.
 
 What the code already guarantees, so you do not have to: new pages open in the background
-(`--backgroundNewPages`), page tools need a `pageId` (`--pageIdRouting`), sensitive network
+(`--backgroundNewPages`) and go into this session's tab group, page tools need a `pageId` (`--pageIdRouting`), sensitive network
 headers are redacted, uploads only from `~/Downloads`, `~/dev` and the temp dir.
 
 ## Which browser
@@ -31,7 +31,10 @@ headers are redacted, uploads only from `~/Downloads`, `~/dev` and the temp dir.
    per site, never a copy per step.
 3. Pass `pageId` on every call. Never close, reload or navigate a tab you did not open unless
    he asked for that tab. Close your own tabs when the task is done.
-4. Never bring a tab or the window to the front (`select_page` with `bringToFront`); if a page
+4. The tabs you open land in the tab group `[pi] <herdr tab name>` (by code, through the
+   `pi tab groups` extension); at the end of the session the group is collapsed, not closed.
+   A tab in **another** `[pi] …` group belongs to another session: do not touch it.
+5. Never bring a tab or the window to the front (`select_page` with `bringToFront`); if a page
    only works when visible, say so and ask.
 
 ## Actions that need his explicit OK, each time

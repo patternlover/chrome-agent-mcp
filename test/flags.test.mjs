@@ -3,9 +3,9 @@ import { test } from 'node:test';
 
 import { DEFAULT_PORT, mcpArgs, resolvePort } from '../lib/flags.mjs';
 
-test('default port is 9222, the one Dia is relaunched with', () => {
-  assert.equal(resolvePort({}), 9222);
-  assert.equal(DEFAULT_PORT, 9222);
+test('default port is 9333, non-standard: generic malware scans 9222', () => {
+  assert.equal(resolvePort({}), 9333);
+  assert.equal(DEFAULT_PORT, 9333);
 });
 
 test('port from the environment, validated', () => {
