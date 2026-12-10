@@ -68,11 +68,11 @@ service worker with `Extensions.triggerAction` (on a tab target; the action does
 calls `piGroup(targetId, title, color)` in it with `Runtime.evaluate`. The worker maps the CDP
 target to a tab with `chrome.debugger.getTargets()` — a listing, no attach, so no debugging
 banner — and groups it. The title is `[pi] ` + the herdr tab label of the session (the folder
-name outside herdr), the color a stable hash of it. When pi closes the session's stdin the
+name outside herdr), the color always grey, Dia's default. When pi closes the session's stdin the
 wrapper calls `piCollapse(title)`: the tabs stay, the group folds.
 
 Measured on Dia (Chromium 159), 2026-12-10: two new pages went into `[pi] dia_browser_unify`
-(blue), and the group was collapsed when the session ended. `Extensions.setStorageItems`
+and the group was collapsed when the session ended. `Extensions.setStorageItems`
 answered "Extension not found" for an unpacked extension, which is why the channel is
 triggerAction + evaluate and not storage. No icon: the tab-group API has title and color only.
 

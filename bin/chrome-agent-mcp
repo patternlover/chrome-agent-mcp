@@ -13,7 +13,7 @@ import { decide, findDia, hasPortFlag, launchdPlist, openArgs } from '../lib/dia
 import { mcpArgs, resolvePort } from '../lib/flags.mjs';
 import { guardLine } from '../lib/guard.mjs';
 import { LAUNCHER_NAME, dockTileXml, launcherScript } from '../lib/dock.mjs';
-import { colorFor, groupTitle, newPageRequest, newPageTargets, responseTo, sessionLabel } from '../lib/groups.mjs';
+import { GROUP_COLOR, groupTitle, newPageRequest, newPageTargets, responseTo, sessionLabel } from '../lib/groups.mjs';
 import { callExtension, extensionId, listTargets } from '../lib/cdp.mjs';
 
 const require = createRequire(import.meta.url);
@@ -290,7 +290,7 @@ function cmdMcp(port, rest) {
     if (!extId) return;
     const name = label();
     for (const target of newPageTargets(before, await listTargets(port))) {
-      const r = await callExtension(port, { extId, expression: `piGroup(${JSON.stringify(target.id)}, ${JSON.stringify(groupTitle(name))}, ${JSON.stringify(colorFor(name))})` });
+      const r = await callExtension(port, { extId, expression: `piGroup(${JSON.stringify(target.id)}, ${JSON.stringify(groupTitle(name))}, ${JSON.stringify(GROUP_COLOR)})` });
       if (r?.ok) mine.push(target.id);
       else note(`tab group: ${r?.error ?? 'no answer'}`);
     }

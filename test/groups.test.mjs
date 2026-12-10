@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { colorFor, groupTitle, newPageRequest, newPageTargets, responseTo, sessionLabel } from '../lib/groups.mjs';
+import { GROUP_COLOR, groupTitle, newPageRequest, newPageTargets, responseTo, sessionLabel } from '../lib/groups.mjs';
 
 const herdr = (label) => JSON.stringify({ result: { tab: { label, tab_id: 'w22:t1' } } });
 
@@ -16,10 +16,8 @@ test('outside herdr, or with herdr unreadable, the folder name', () => {
   assert.equal(sessionLabel({ env: { HERDR_TAB_ID: 'w1:t1' }, cwd: '/Users/x/dev/work', herdrTab: herdr('  ') }), 'work');
 });
 
-test('same label, same color; only Chromium group colors', () => {
-  assert.equal(colorFor('work'), colorFor('work'));
-  const allowed = new Set(['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange']);
-  for (const l of ['a', 'work', 'dia_browser_unify', 'GTM Dainese']) assert.ok(allowed.has(colorFor(l)));
+test('every group gets Dia\'s default color, grey', () => {
+  assert.equal(GROUP_COLOR, 'grey');
 });
 
 test('the new tab is the page target that was not there before', () => {
