@@ -307,6 +307,15 @@ function cmdMcp(port, rest) {
     }
     return problems;
   };
+  // Before new_page: the extension groups the tab in tabs.onCreated, while it is still blank
+  // (see extension/sw.js). Best effort: if it misses, group() after the response still groups it.
+  const arm = async () => {
+    if (extId === undefined) extId = await extensionId(port).catch(() => null);
+    if (!extId) return;
+    await callExtension(port, { extId, expression: `piArm(${JSON.stringify(groupTitle(label()))}, ${JSON.stringify(GROUP_COLOR)})` }).catch((e) =>
+      note(`arm: ${e.message}`),
+    );
+  };
   const collapse = async () => {
     if (!extId || !mine.length) return;
     await callExtension(port, { extId, expression: `piCollapse(${JSON.stringify(groupTitle(label()))})` });
@@ -351,7 +360,10 @@ function cmdMcp(port, rest) {
       const { line, changed } = guardLine(raw);
       if (changed) note('select_page: bringToFront forced to false (Dia stays behind)');
       const np = newPageRequest(line);
-      if (np) pending.set(np.id, await listTargets(port).catch(() => []));
+      if (np) {
+        pending.set(np.id, await listTargets(port).catch(() => []));
+        await arm();
+      }
       child.stdin.write(`${line}\n`);
     });
   };

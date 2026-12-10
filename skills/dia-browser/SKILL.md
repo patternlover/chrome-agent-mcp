@@ -31,7 +31,7 @@ headers are redacted, uploads only from `~/Downloads`, `~/dev` and the temp dir.
    per site, never a copy per step.
 3. Pass `pageId` on every call. Never close, reload or navigate a tab you did not open unless
    he asked for that tab. Close your own tabs when the task is done.
-4. The tabs you open land in the tab group `[pi] <herdr tab name>` (by code, through the
+4. The tabs you open are born in the tab group `[pi] <herdr tab name>` (by code, through the
    `pi tab groups` extension); at the end of the session the group is collapsed, not closed.
    A tab in **another** `[pi] …` group belongs to another session: do not touch it.
    If a `new_page` response carries `WARNING: the tab is NOT in this session's group`, stop and

@@ -71,6 +71,16 @@ banner — and groups it. The title is `[pi] ` + the herdr tab label of the sess
 name outside herdr), the color always grey, Dia's default. When pi closes the session's stdin the
 wrapper calls `piCollapse(title)`: the tabs stay, the group folds.
 
+**Grouped at birth (0.3.0).** No API creates a tab inside a group: CDP has no group option and
+`chrome.tabs.create` rejects `groupId` ("Unexpected property: 'groupId'", measured in Dia
+2026-12-10; a tab opened next to, or from, a grouped tab is not added to the group either). So
+just before forwarding `new_page` the wrapper calls `piArm(title, color)` in the extension, and its
+`tabs.onCreated` listener groups the next *blank background* tab (the one `new_page` creates, before
+it navigates). A tab Edoardo opens himself is active, so it is never taken. Measured on Dia
+(Chromium 159), three runs: grouped 48-53 ms after creation, every time while the tab was still
+`about:blank`. If the arm misses, `piGroup` after the response groups the tab as before.
+After changing `extension/`, reload it (dia://extensions, or `chrome.runtime.reload()` in its worker).
+
 Dia refuses `Extensions.triggerAction` on some tabs ("No action found for the provided extension
 id", measured 2026-12-10 on a Telegram and a Bitwarden tab), so the wrapper tries the tab of the
 new page first and then every other tab in turn. The `new_page` response is held until the tab is
