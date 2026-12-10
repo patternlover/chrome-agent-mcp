@@ -1,21 +1,36 @@
 #!/usr/bin/env node
-// chrome-agent-mcp: with no arguments it IS the MCP server (Playwright MCP
-// attached to the Chrome window this package started). Subcommands manage that
-// browser: open, status, tab.
-import { spawn } from 'node:child_process';
-import { accessSync, constants } from 'node:fs';
+// chrome-agent-mcp: the one place where agents meet the human's browser (Dia).
+// With no arguments it IS the MCP server: chrome-devtools-mcp attached to Dia's debug port,
+// with the flags of lib/flags.mjs. The subcommands keep Dia running with that port.
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, lstatSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-import { mcpArgs, parseArgs, parseTabArgs, resolvePort } from '../lib/cli.mjs';
-import { ensurePatch } from '../lib/ensure.mjs';
-import { launchPlan, outputDir, profileDir } from '../lib/launch.mjs';
-import { formatTabs } from '../lib/tabs.mjs';
+import { decide, findDia, hasPortFlag, launchdPlist, openArgs } from '../lib/dia.mjs';
+import { mcpArgs, resolvePort } from '../lib/flags.mjs';
+import { guardLine } from '../lib/guard.mjs';
 
 const require = createRequire(import.meta.url);
+const HOME = homedir();
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const BIN = join(ROOT, 'bin', 'chrome-agent-mcp');
+const LABEL = 'com.edoardo.chrome-agent-mcp';
+const PLIST = join(HOME, 'Library', 'LaunchAgents', `${LABEL}.plist`);
+const LOG = join(HOME, 'Library', 'Logs', 'chrome-agent-mcp.log');
+const STATE = join(HOME, '.local', 'state', 'chrome-agent-mcp', 'state.json');
+const MCP_JSON = join(HOME, '.pi', 'agent', 'mcp.json');
+const SKILL_LINK = join(HOME, '.pi', 'agent', 'skills', 'dia-browser');
+const MCP_NAME = 'browser';
+// The stable Homebrew link, not process.execPath: that is a versioned Cellar path that a
+// `brew upgrade` deletes, and launchd and mcp.json would point at nothing.
+const NODE = ['/opt/homebrew/bin/node', '/usr/local/bin/node'].find((p) => existsSync(p)) ?? process.execPath;
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const stamp = () => new Date().toLocaleString('sv-SE'); // local time, YYYY-MM-DD HH:MM:SS
+const log = (line) => console.log(`${stamp()} ${line}`);
 
 async function version(port) {
   try {
@@ -26,251 +41,229 @@ async function version(port) {
   }
 }
 
-/** True when the debug port answers: the outcome is read, never assumed. */
-async function waitForPort(port, seconds = 15) {
-  for (let i = 0; i < seconds * 2; i++) {
-    if (await version(port)) return true;
+function currentDia() {
+  return findDia(execFileSync('ps', ['-axo', 'pid=,etime=,command='], { encoding: 'utf8' }));
+}
+
+function frontIsDia() {
+  try {
+    const asn = execFileSync('lsappinfo', ['front'], { encoding: 'utf8' }).trim();
+    return /Dia"?$/.test(execFileSync('lsappinfo', ['info', '-only', 'name', asn], { encoding: 'utf8' }).trim());
+  } catch {
+    return false;
+  }
+}
+
+function readState() {
+  try {
+    return JSON.parse(readFileSync(STATE, 'utf8'));
+  } catch {
+    return { triedPids: [], relaunches: [], warnedPids: [] };
+  }
+}
+
+function writeState(state) {
+  mkdirSync(dirname(STATE), { recursive: true });
+  state.triedPids = state.triedPids.slice(-20);
+  state.warnedPids = state.warnedPids.slice(-20);
+  state.relaunches = state.relaunches.filter((t) => Date.now() - t < 3600_000);
+  writeFileSync(STATE, JSON.stringify(state));
+}
+
+/** SIGTERM is Chromium's graceful quit: the session is saved and the tabs come back. */
+async function relaunch(dia, port) {
+  const wasFront = frontIsDia();
+  process.kill(dia.pid, 'SIGTERM');
+  for (let i = 0; i < 40; i++) {
+    try {
+      process.kill(dia.pid, 0);
+    } catch {
+      break;
+    }
     await sleep(500);
   }
+  try {
+    process.kill(dia.pid, 0);
+    log(`ERROR: Dia (pid ${dia.pid}) did not quit in 20 s, left as it is`);
+    return false;
+  } catch {
+    /* gone, as wanted */
+  }
+  await sleep(1000);
+  execFileSync('open', openArgs({ port, wasFront }));
+  for (let i = 0; i < 60; i++) {
+    if (await version(port)) {
+      log(`Dia relaunched with port ${port}`);
+      return true;
+    }
+    await sleep(500);
+  }
+  log(`ERROR: Dia relaunched but port ${port} does not answer`);
   return false;
 }
 
-function here(port) {
-  const platform = process.platform;
-  const profile = profileDir({
-    platform,
-    home: homedir(),
-    localAppData: process.env.LOCALAPPDATA,
-  });
-  return launchPlan({ platform, profileDir: profile, port, chromePath: process.env.CHROME_PATH });
-}
-
-function outDir() {
-  return outputDir({
-    platform: process.platform,
-    home: homedir(),
-    localAppData: process.env.LOCALAPPDATA,
-  });
-}
-
-async function cmdStatus(port, patch) {
-  console.log(`playwright-core patch: ${patch.status === 'already' ? 'already applied' : 'applied now'}`);
-  const info = await version(port);
-  if (!info) {
-    console.log(`port ${port}: closed`);
-    return 0;
+/** One watcher tick (launchd, every 10 s), or the explicit `dia --now`. */
+async function cmdDia(port, { force }) {
+  const state = readState();
+  const dia = currentDia();
+  const recent = state.relaunches.filter((t) => Date.now() - t < 300_000).length;
+  let verdict = decide({ dia, port, triedPids: new Set(state.triedPids), force });
+  // Two relaunches in five minutes that did not stick: stop, do not loop on the human's browser.
+  if (verdict.action === 'relaunch' && !force && recent >= 2) {
+    verdict = { action: 'warn', reason: `two relaunches in 5 min did not keep port ${port}; stopped. Run "chrome-agent-mcp dia --now"` };
   }
-  console.log(`port ${port}: open`);
-  console.log(`browser: ${info.Browser}`);
-  console.log(`profile: ${here(port).args.find((a) => a.startsWith('--user-data-dir=')).slice('--user-data-dir='.length)}`);
-  return 0;
-}
-
-async function cmdOpen(port) {
-  const info = await version(port);
-  if (info) {
-    console.log(`port ${port}: already open (${info.Browser})`);
-    return 0;
-  }
-  const plan = here(port);
-  // A Windows install that is not in Program Files (Canary, a 32 bit build, a
-  // user level install) must fail with the path it tried, not with "port closed".
-  if (isAbsolute(plan.command)) {
-    try {
-      accessSync(plan.command, constants.X_OK);
-    } catch {
-      console.error(`ERROR: no Chrome at ${plan.command}. Set CHROME_PATH to the binary Chrome uses.`);
-      return 1;
+  if (verdict.action === 'warn') {
+    if (!state.warnedPids.includes(dia.pid)) {
+      log(verdict.reason);
+      state.warnedPids.push(dia.pid);
+      writeState(state);
     }
-  }
-  const child = spawn(plan.command, plan.args, { stdio: 'ignore', detached: true });
-  child.unref();
-  if (!(await waitForPort(port))) {
-    console.error(`ERROR: Chrome started but the debug port ${port} is not answering`);
-    return 1;
-  }
-  console.log(`port ${port}: open`);
-  return 0;
-}
-
-/** Quits the browser we started: the profile keeps its logins, the port closes. */
-async function cmdClose(port) {
-  const info = await version(port);
-  if (!info) {
-    console.log(`port ${port}: already closed`);
     return 0;
   }
-  const ws = new WebSocket(info.webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => {
-    ws.addEventListener('open', () => ws.send(JSON.stringify({ id: 1, method: 'Browser.close' })));
-    ws.addEventListener('message', () => resolve());
-    ws.addEventListener('error', () => reject(new Error('CDP unreachable')));
-  }).finally(() => ws.close());
-
-  for (let i = 0; i < 20; i++) {
-    if (!(await version(port))) {
-      console.log(`port ${port}: closed`);
-      return 0;
-    }
-    await sleep(250);
+  if (verdict.action === 'none') {
+    if (force) console.log(verdict.reason);
+    return 0;
   }
-  console.error(`ERROR: asked Chrome to close but port ${port} still answers`);
-  return 1;
+  log(`relaunch: ${verdict.reason}`);
+  state.triedPids.push(dia.pid);
+  state.relaunches.push(Date.now());
+  writeState(state);
+  return (await relaunch(dia, port)) ? 0 : 1;
 }
 
-/** Every open page, so the human can see what the agent has open without switching. */
-async function cmdTabs(port) {
+async function cmdStatus(port) {
+  const info = await version(port);
+  const dia = currentDia();
+  console.log(`port ${port}: ${info ? `open (${info.Browser})` : 'closed'}`);
+  console.log(`Dia: ${dia ? `pid ${dia.pid}, ${hasPortFlag(dia.command, port) ? 'with' : 'WITHOUT'} the port flag` : 'not running'}`);
+  let loaded = false;
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(3000) });
-    if (!res.ok) throw new Error(String(res.status));
-    console.log(formatTabs(await res.json()));
-    return 0;
+    execFileSync('launchctl', ['print', `gui/${process.getuid()}/${LABEL}`], { stdio: 'ignore' });
+    loaded = true;
   } catch {
-    console.error(`port ${port}: closed. Start it first: chrome-agent-mcp open`);
-    return 1;
+    /* not loaded */
+  }
+  console.log(`watcher: ${loaded ? 'loaded' : 'NOT loaded'} (${LABEL})`);
+  console.log(`mcp: ${mcpRegistered() ? `"${MCP_NAME}" in ${MCP_JSON}` : 'NOT registered'}`);
+  return info && dia && loaded ? 0 : 1;
+}
+
+function readMcp() {
+  try {
+    return JSON.parse(readFileSync(MCP_JSON, 'utf8'));
+  } catch {
+    return { mcpServers: {} };
   }
 }
 
-/** Creates a tab in the background: Chromium's default would foreground it and steal focus. */
-async function cmdTab(port, rest) {
-  let options;
+function mcpRegistered() {
+  return Boolean(readMcp().mcpServers?.[MCP_NAME]);
+}
+
+function cmdInstall() {
+  require.resolve('chrome-devtools-mcp/package.json'); // fails loudly before touching anything
+  mkdirSync(dirname(PLIST), { recursive: true });
+  mkdirSync(dirname(LOG), { recursive: true });
+  writeFileSync(PLIST, launchdPlist({ label: LABEL, node: NODE, bin: BIN, logFile: LOG }));
   try {
-    options = parseTabArgs(rest);
-  } catch (error) {
-    console.error(error.message);
-    return 2;
+    execFileSync('launchctl', ['bootout', `gui/${process.getuid()}/${LABEL}`], { stdio: 'ignore' });
+  } catch {
+    /* was not loaded */
   }
-  const { url, newWindow, label } = options;
-  const info = await version(port);
-  if (!info) {
-    console.error(`port ${port}: closed. Start it first: chrome-agent-mcp open`);
-    return 1;
+  execFileSync('launchctl', ['bootstrap', `gui/${process.getuid()}`, PLIST]);
+  console.log(`watcher: ${PLIST}`);
+
+  const mcp = readMcp();
+  mcp.mcpServers = mcp.mcpServers ?? {};
+  mcp.mcpServers[MCP_NAME] = { command: NODE, args: [BIN] };
+  mkdirSync(dirname(MCP_JSON), { recursive: true });
+  writeFileSync(MCP_JSON, `${JSON.stringify(mcp, null, 2)}\n`);
+  console.log(`mcp: "${MCP_NAME}" in ${MCP_JSON}`);
+
+  const target = join(ROOT, 'skills', 'dia-browser');
+  try {
+    lstatSync(SKILL_LINK);
+    rmSync(SKILL_LINK, { recursive: false, force: true });
+  } catch {
+    /* no previous link */
   }
-  const ws = new WebSocket(info.webSocketDebuggerUrl);
-  const id = await new Promise((resolve, reject) => {
-    ws.addEventListener('open', () => {
-      ws.send(JSON.stringify({ id: 1, method: 'Target.createTarget', params: { url, background: true, newWindow } }));
-    });
-    ws.addEventListener('message', (event) => {
-      const message = JSON.parse(String(event.data));
-      if (message.id !== 1) return;
-      if (message.error) reject(new Error(message.error.message));
-      else resolve(message.result.targetId);
-    });
-    ws.addEventListener('error', () => reject(new Error('CDP unreachable')));
-  }).finally(() => ws.close());
-  console.log(id);
-  if (label) await tagTitle(port, id, label);
+  mkdirSync(dirname(SKILL_LINK), { recursive: true });
+  symlinkSync(target, SKILL_LINK);
+  console.log(`skill: ${SKILL_LINK} -> ${target}`);
   return 0;
 }
 
-/**
- * Prefixes the page title, so a tab strip with several agents reads clearly.
- * Best effort: a single page application may rewrite its title afterwards, which
- * is why the separate window, not the label, is what really keeps work apart.
- */
-async function tagTitle(port, targetId, label) {
-  const titleOf = async () => {
-    try {
-      const list = await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(2000) })).json();
-      return list.find((t) => t.id === targetId)?.title ?? '';
-    } catch {
-      return '';
-    }
-  };
-
-  // Tag after the page has a title of its own, otherwise the load overwrites it.
-  for (let i = 0; i < 40; i++) {
-    const title = await titleOf();
-    if (title.startsWith(label)) return;
-    if (title) {
-      await evaluateInTarget(port, targetId, `document.title = ${JSON.stringify(label)} + ' \u00b7 ' + document.title`);
-      await sleep(300);
-      if ((await titleOf()).startsWith(label)) return;
-      return;
-    }
-    await sleep(250);
+function cmdUninstall() {
+  try {
+    execFileSync('launchctl', ['bootout', `gui/${process.getuid()}/${LABEL}`], { stdio: 'ignore' });
+  } catch {
+    /* not loaded */
   }
-}
-
-async function evaluateInTarget(port, targetId, expression) {
-  const info = await version(port);
-  if (!info) return;
-  const ws = new WebSocket(info.webSocketDebuggerUrl);
-  await new Promise((resolve) => {
-    ws.addEventListener('open', () => {
-      ws.send(JSON.stringify({ id: 1, method: 'Target.attachToTarget', params: { targetId, flatten: true } }));
-    });
-    ws.addEventListener('message', (event) => {
-      const message = JSON.parse(String(event.data));
-      if (message.id === 1 && message.result?.sessionId) {
-        ws.send(JSON.stringify({ id: 2, method: 'Runtime.evaluate', sessionId: message.result.sessionId, params: { expression } }));
-        return;
-      }
-      if (message.id === 2) resolve();
-    });
-    ws.addEventListener('error', () => resolve());
-    setTimeout(resolve, 5000);
-  }).finally(() => ws.close());
+  if (existsSync(PLIST)) rmSync(PLIST);
+  const mcp = readMcp();
+  if (mcp.mcpServers?.[MCP_NAME]) {
+    delete mcp.mcpServers[MCP_NAME];
+    writeFileSync(MCP_JSON, `${JSON.stringify(mcp, null, 2)}\n`);
+  }
+  rmSync(SKILL_LINK, { force: true });
+  console.log('watcher, mcp entry and skill link removed; Dia keeps running as it is');
+  return 0;
 }
 
 function cmdMcp(port, rest) {
-  const pkgPath = require.resolve('@playwright/mcp/package.json');
+  const pkgPath = require.resolve('chrome-devtools-mcp/package.json');
   const pkg = require(pkgPath);
-  const cli = join(dirname(pkgPath), pkg.bin['playwright-mcp']);
-  const child = spawn(process.execPath, [cli, ...mcpArgs({ port, rest, outputDir: outDir() })], { stdio: 'inherit' });
+  const cli = join(dirname(pkgPath), pkg.bin['chrome-devtools-mcp']);
+  // stdout and stderr go straight through; stdin passes the guard line by line.
+  const child = spawn(process.execPath, [cli, ...mcpArgs({ port, home: HOME, rest })], { stdio: ['pipe', 'inherit', 'inherit'] });
   child.on('exit', (code, signal) => process.exit(signal ? 1 : (code ?? 0)));
+  let buffer = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    buffer += chunk;
+    let i;
+    while ((i = buffer.indexOf('\n')) >= 0) {
+      const { line, changed } = guardLine(buffer.slice(0, i));
+      buffer = buffer.slice(i + 1);
+      if (changed) console.error('[chrome-agent-mcp] select_page: bringToFront forced to false (Dia stays behind)');
+      child.stdin.write(`${line}\n`);
+    }
+  });
+  // Closing stdin (pi ends the session) ends the child too.
+  process.stdin.on('end', () => {
+    if (buffer) child.stdin.write(guardLine(buffer).line);
+    child.stdin.end();
+  });
   return new Promise(() => {});
 }
 
 function usage() {
-  console.log(`chrome-agent-mcp — Playwright MCP over the Chrome window you are logged into.
+  console.log(`chrome-agent-mcp — agents in the browser the human is using (Dia), without dialogs or focus theft.
 
-  chrome-agent-mcp                  run the MCP server (stdio), attached to the local Chrome
-  chrome-agent-mcp open             start that Chrome without bringing it to the foreground
-  chrome-agent-mcp close            quit that Chrome, keeping the profile and its logins
-  chrome-agent-mcp status           print whether the debug port answers
-  chrome-agent-mcp tab [--window] [--label <name>] <url>
-                                    open a tab in the background, print its target id
-                                    --window  own window, so agents do not mix visually
-                                    --label   prefix the page title with the agent name
-  chrome-agent-mcp tabs             list the open pages (id, title, url)
+  chrome-agent-mcp               run the MCP server (stdio): chrome-devtools-mcp on Dia's debug port
+  chrome-agent-mcp status        port, Dia, watcher, MCP registration
+  chrome-agent-mcp dia --now     relaunch Dia with the debug port now (tabs are restored)
+  chrome-agent-mcp dia-watch     one watcher tick (launchd runs it every 10 s)
+  chrome-agent-mcp install       watcher in launchd, "${MCP_NAME}" in ~/.pi/agent/mcp.json, the skill link
+  chrome-agent-mcp uninstall     the reverse
 
-  CHROME_AGENT_MCP_PORT   debug port (default 9223)
-  CHROME_PATH             chrome to start, when it is not where this expects it:
-                          the .app bundle on macOS, the .exe on Windows`);
+  CHROME_AGENT_MCP_PORT   debug port (default 9222)`);
   return 0;
 }
 
 const port = resolvePort(process.env);
-const { cmd, rest } = parseArgs(process.argv.slice(2));
-
-if (cmd === 'help') {
-  process.exitCode = usage();
-} else {
-  // Applied on every start, not at install time: npm 11 skips install scripts
-  // unless allowed, and running unpatched is exactly the focus theft this exists for.
-  let patch;
-  try {
-    patch = ensurePatch();
-    if (patch.status === 'patched') console.error(`[chrome-agent-mcp] patched playwright-core (${patch.bundle})`);
-  } catch (error) {
-    console.error(`[chrome-agent-mcp] ${error.message}`);
-    console.error('[chrome-agent-mcp] Refusing to start without the patch: new tabs would steal the focus.');
-    process.exit(1);
-  }
-
-  const code = await (cmd === 'status'
-    ? cmdStatus(port, patch)
-    : cmd === 'open'
-      ? cmdOpen(port)
-      : cmd === 'close'
-        ? cmdClose(port)
-      : cmd === 'tab'
-        ? cmdTab(port, rest)
-      : cmd === 'tabs'
-        ? cmdTabs(port)
-        : cmdMcp(port, rest));
-
-  process.exitCode = code;
-}
+const [cmd, ...rest] = process.argv.slice(2);
+const code = await (cmd === 'help' || cmd === '--help'
+  ? usage()
+  : cmd === 'status'
+    ? cmdStatus(port)
+    : cmd === 'dia'
+      ? cmdDia(port, { force: rest.includes('--now') })
+      : cmd === 'dia-watch'
+        ? cmdDia(port, { force: false })
+        : cmd === 'install'
+          ? cmdInstall()
+          : cmd === 'uninstall'
+            ? cmdUninstall()
+            : cmdMcp(port, cmd === undefined ? [] : [cmd, ...rest]));
+process.exitCode = code;

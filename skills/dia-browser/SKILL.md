@@ -1,0 +1,57 @@
+---
+name: dia-browser
+description: Use whenever a task needs Edoardo's real browser, Dia — a page he is logged into, a tab he says he has open, GTM, GA4, Tag Assistant, Looker Studio, LibreChat admin, a client site where consent or tags are measured. The tools are mcp__browser__* (chrome-devtools-mcp on Dia's debug port). Also use it to pick between that and the headless browser_* tools.
+---
+
+# Dia, the browser Edoardo works in
+
+One entity owns the agent-browser contract: the repo `~/dev/chrome-agent-mcp`. It runs Google's
+`chrome-devtools-mcp` (pinned) attached to Dia's debug port `127.0.0.1:9222`, and a launchd
+watcher keeps Dia started with that port. Verified on this Mac 2026-12-10 (Dia 1.60.1,
+Chromium 158): no consent dialog, all tabs visible, new tabs stay in the background, the
+window does not come forward.
+
+What the code already guarantees, so you do not have to: new pages open in the background
+(`--backgroundNewPages`), page tools need a `pageId` (`--pageIdRouting`), sensitive network
+headers are redacted, uploads only from `~/Downloads`, `~/dev` and the temp dir.
+
+## Which browser
+
+- **Dia (`mcp__browser__*`)** for anything that needs Edoardo's sessions or his open tabs, and
+  for every measurement on a client site (consent, tags, dataLayer, collect requests).
+- **Headless `browser_*` (pi-browser-use)** only for anonymous checks and `localhost`
+  screenshots. Never for consent or tag measurements: a `HeadlessChrome` user agent makes
+  Usercentrics grant consent by itself. Never `browser_switch_mode` to `existing`: it targets
+  Google Chrome's profile, not Dia.
+
+## Tabs
+
+1. `list_pages` first. When Edoardo says "ce l'ho aperto", act in **his** tab.
+2. Otherwise open your own with `new_page` and keep working in it with `navigate_page`: one tab
+   per site, never a copy per step.
+3. Pass `pageId` on every call. Never close, reload or navigate a tab you did not open unless
+   he asked for that tab. Close your own tabs when the task is done.
+4. Never bring a tab or the window to the front (`select_page` with `bringToFront`); if a page
+   only works when visible, say so and ask.
+
+## Actions that need his explicit OK, each time
+
+- GTM **Submit/Publish**, saving a GA4 or admin setting, deleting anything.
+- Sending a form, an email, a message, an order or a payment.
+- Importing into a GTM workspace is fine when he asked for that import; publishing is not.
+- Test events: never push a conversion event with a value; block the vendor domains before any
+  synthetic event (vault note «Verificare un container GTM in browser»).
+
+## Hands off
+
+- Password manager tabs (`passwd.team`), cookies, tokens, `localStorage` of auth pages: do not
+  read them, do not copy them into the chat.
+
+## When it does not work
+
+- `chrome-agent-mcp status`: port, Dia, watcher, MCP registration.
+- Port closed and Dia running without the flag: `chrome-agent-mcp dia --now` relaunches Dia
+  with the port. Tabs come back, but text he is typing in a page is lost: ask first, unless
+  Dia was opened less than a minute ago.
+- An "Allow remote debugging?" dialog means something used `--autoConnect`, not this setup.
+- Watcher log: `~/Library/Logs/chrome-agent-mcp.log`.

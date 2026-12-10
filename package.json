@@ -1,7 +1,7 @@
 {
   "name": "chrome-agent-mcp",
-  "version": "0.1.0",
-  "description": "Playwright MCP attached to a Chrome window you stay logged into, that does not steal your focus when the agent opens tabs",
+  "version": "0.2.0",
+  "description": "Agents in the browser you are using (Dia): chrome-devtools-mcp on its debug port, no consent dialog, no focus theft, one set of rules",
   "type": "module",
   "bin": {
     "chrome-agent-mcp": "bin/chrome-agent-mcp"
@@ -9,14 +9,13 @@
   "files": [
     "bin/",
     "lib/",
-    "scripts/postinstall.mjs"
+    "skills/"
   ],
   "scripts": {
-    "test": "node --test test/*.test.mjs",
-    "postinstall": "node scripts/postinstall.mjs"
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@playwright/mcp": "0.0.84"
+    "chrome-devtools-mcp": "1.16.0"
   },
   "engines": {
     "node": ">=22"
@@ -27,13 +26,12 @@
   },
   "keywords": [
     "mcp",
-    "playwright",
-    "chrome",
+    "chrome-devtools-mcp",
+    "dia",
     "cdp"
   ],
   "license": "MIT",
   "os": [
-    "darwin",
-    "win32"
+    "darwin"
   ]
 }
