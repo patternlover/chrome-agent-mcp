@@ -9,10 +9,10 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { decide, findDia, hasPortFlag, launchdPlist, openArgs } from '../lib/dia.mjs';
+import { DIA_BUNDLE, WATCH_SECONDS, decide, findDia, hasPortFlag, launchdPlist, openArgs, openPlan } from '../lib/dia.mjs';
 import { mcpArgs, resolvePort } from '../lib/flags.mjs';
 import { guardLine } from '../lib/guard.mjs';
-import { LAUNCHER_NAME, dockTileXml, launcherScript } from '../lib/dock.mjs';
+import { LINK_BUNDLE_ID, LINK_NAME, OLD_LAUNCHER_NAME, defaultBrowserSwift, dockTileXml, dockUrl, linkPlistCommands, linkScript } from '../lib/dock.mjs';
 import { GROUP_COLOR, groupTitle, newPageRequest, newPageTargets, responseTo, sessionLabel, withWarning } from '../lib/groups.mjs';
 import { callExtension, extensionId, listTargets } from '../lib/cdp.mjs';
 
@@ -119,7 +119,7 @@ async function relaunch(dia, port) {
   return false;
 }
 
-/** One watcher tick (launchd, every 10 s), or the explicit `dia --now`. */
+/** One watcher tick (every WATCH_SECONDS in the launchd loop), or the explicit `dia --now`. */
 async function cmdDia(port, { force }) {
   const state = readState();
   const dia = currentDia();
@@ -148,6 +148,60 @@ async function cmdDia(port, { force }) {
   return (await relaunch(dia, port)) ? 0 : 1;
 }
 
+/** The watcher as one long process (launchd KeepAlive): a tick every WATCH_SECONDS. */
+async function cmdWatchLoop(port) {
+  for (;;) {
+    try {
+      await cmdDia(port, { force: false });
+    } catch (e) {
+      log(`watch: ${e.message}`);
+    }
+    await sleep(WATCH_SECONDS * 1000);
+  }
+}
+
+async function waitPort(port, seconds) {
+  for (let i = 0; i < seconds * 2; i++) {
+    if (await version(port)) return true;
+    await sleep(500);
+  }
+  return false;
+}
+
+/**
+ * The Dia Link handler (default browser): links and files go to Dia, and Dia is never left
+ * running without the port. Opening a link brings Dia forward, as any browser would.
+ */
+async function cmdOpen(port, targets) {
+  const dia = currentDia();
+  const plan = openPlan({ dia, port });
+  if (plan === 'start') {
+    log(`open: Dia closed, starting it with port ${port}`);
+    execFileSync('open', ['-b', DIA_BUNDLE, '--args', `--remote-debugging-port=${port}`]);
+    if (!(await waitPort(port, 30))) log(`ERROR: Dia started but port ${port} does not answer`);
+  } else if (plan === 'relaunch') {
+    log(`open: Dia (pid ${dia.pid}) without port ${port}, relaunching it before the link`);
+    const state = readState();
+    state.triedPids.push(dia.pid); // the watcher must not relaunch it a second time
+    state.relaunches.push(Date.now());
+    writeState(state);
+    await relaunch(dia, port);
+  }
+  execFileSync('open', ['-b', DIA_BUNDLE, ...targets]);
+  return 0;
+}
+
+/** The bundle id macOS opens https links with (LaunchServices), or 'unknown'. */
+function httpsHandler() {
+  try {
+    const plist = join(HOME, 'Library', 'Preferences', 'com.apple.LaunchServices', 'com.apple.launchservices.secure.plist');
+    const json = JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', plist], { encoding: 'utf8' }));
+    return (json.LSHandlers ?? []).find((h) => h.LSHandlerURLScheme === 'https')?.LSHandlerRoleAll ?? 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
 async function cmdStatus(port) {
   const info = await version(port);
   const dia = currentDia();
@@ -161,6 +215,8 @@ async function cmdStatus(port) {
     /* not loaded */
   }
   console.log(`watcher: ${loaded ? 'loaded' : 'NOT loaded'} (${LABEL})`);
+  const handler = httpsHandler();
+  console.log(`links: ${handler}${handler === LINK_BUNDLE_ID ? '' : ` (NOT ${LINK_NAME}: run "chrome-agent-mcp dock")`}`);
   console.log(`mcp: ${mcpRegistered() ? `"${MCP_NAME}" in ${MCP_JSON}` : 'NOT registered'}`);
   return info && dia && loaded ? 0 : 1;
 }
@@ -227,30 +283,101 @@ function cmdUninstall() {
   return 0;
 }
 
-/**
- * ~/Applications/Dia Debug.app: Dia's icon, opens Dia with the port (or only brings it forward
- * when it already runs), pinned in the Dock. Rebuilt from scratch each time, idempotent.
- */
-function cmdDock(port) {
-  const app = join(HOME, 'Applications', `${LAUNCHER_NAME}.app`);
-  const src = join(HOME, '.local', 'state', 'chrome-agent-mcp', 'launcher.applescript');
+const LSREGISTER = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
+const DIA_APP = '/Applications/Dia.app';
+
+/** ~/Applications/Dia Link.app, the invisible default browser. Rebuilt from scratch, idempotent. */
+function buildLinkApp(port) {
+  const app = join(HOME, 'Applications', `${LINK_NAME}.app`);
+  const src = join(dirname(STATE), 'dia-link.applescript');
   mkdirSync(dirname(src), { recursive: true });
-  writeFileSync(src, launcherScript(port));
+  writeFileSync(src, linkScript({ port, node: NODE, bin: BIN, logFile: LOG }));
   rmSync(app, { recursive: true, force: true });
   execFileSync('osacompile', ['-o', app, src]);
-  execFileSync('cp', ['/Applications/Dia.app/Contents/Resources/AppIcon.icns', join(app, 'Contents', 'Resources', 'applet.icns')]);
+  const plist = join(app, 'Contents', 'Info.plist');
+  for (const c of linkPlistCommands()) execFileSync('/usr/libexec/PlistBuddy', ['-c', c, plist]);
+  rmSync(join(app, 'Contents', 'Resources', 'Assets.car'), { force: true });
+  execFileSync('cp', [`${DIA_APP}/Contents/Resources/AppIcon.icns`, join(app, 'Contents', 'Resources', 'applet.icns')]);
   execFileSync('codesign', ['--force', '--deep', '--sign', '-', app]);
   execFileSync('touch', [app]);
-  console.log(`launcher: ${app}`);
+  execFileSync(LSREGISTER, ['-f', app]);
+  console.log(`links: ${app}`);
+  return app;
+}
 
-  const dock = execFileSync('defaults', ['read', 'com.apple.dock', 'persistent-apps'], { encoding: 'utf8' });
-  if (dock.includes(encodeURI(app))) {
-    console.log('dock: already pinned');
-  } else {
-    execFileSync('defaults', ['write', 'com.apple.dock', 'persistent-apps', '-array-add', dockTileXml(app, LAUNCHER_NAME)]);
-    execFileSync('killall', ['Dock']);
-    console.log('dock: pinned (the Dock restarted)');
+/** The real Dia.app in the Dock, in place of the old launcher; the old launcher deleted. */
+function pinDia() {
+  const oldApp = join(HOME, 'Applications', `${OLD_LAUNCHER_NAME}.app`);
+  const tmp = join(dirname(STATE), 'dock.plist');
+  execFileSync('defaults', ['export', 'com.apple.dock', tmp]);
+  const pb = (c) => execFileSync('/usr/libexec/PlistBuddy', ['-c', c, tmp], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  const urls = [];
+  for (let i = 0; ; i++) {
+    try {
+      urls.push(pb(`Print :persistent-apps:${i}:tile-data:file-data:_CFURLString`));
+    } catch {
+      try {
+        pb(`Print :persistent-apps:${i}`);
+        urls.push(''); // a tile without a URL (spacer)
+      } catch {
+        break;
+      }
+    }
   }
+  const oldAt = urls.indexOf(dockUrl(oldApp));
+  const diaAt = urls.indexOf(dockUrl(DIA_APP));
+  let changed = false;
+  if (oldAt >= 0 && diaAt >= 0) {
+    pb(`Delete :persistent-apps:${oldAt}`);
+    changed = true;
+  } else if (oldAt >= 0) {
+    const t = `:persistent-apps:${oldAt}:tile-data`;
+    for (const c of [
+      `Delete ${t}`,
+      `Add ${t} dict`,
+      `Add ${t}:file-data dict`,
+      `Add ${t}:file-data:_CFURLString string ${dockUrl(DIA_APP)}`,
+      `Add ${t}:file-data:_CFURLStringType integer 15`,
+      `Add ${t}:file-label string Dia`,
+      `Add ${t}:file-type integer 41`,
+      `Add ${t}:bundle-identifier string ${DIA_BUNDLE}`,
+    ])
+      pb(c);
+    changed = true;
+  }
+  if (changed) execFileSync('defaults', ['import', 'com.apple.dock', tmp]);
+  else if (diaAt < 0) execFileSync('defaults', ['write', 'com.apple.dock', 'persistent-apps', '-array-add', dockTileXml(DIA_APP, 'Dia')]);
+  rmSync(tmp, { force: true });
+  if (changed || diaAt < 0) {
+    execFileSync('killall', ['Dock']);
+    console.log('dock: Dia.app pinned (the Dock restarted)');
+  } else console.log('dock: Dia.app already pinned');
+  if (existsSync(oldApp)) {
+    try {
+      execFileSync(LSREGISTER, ['-u', oldApp]);
+    } catch {
+      /* not registered */
+    }
+    rmSync(oldApp, { recursive: true, force: true });
+    console.log(`removed: ${oldApp}`);
+  }
+}
+
+/**
+ * Dock and links: the real Dia.app in the Dock, Dia Link.app as default browser (macOS asks
+ * Edoardo to confirm, once). Idempotent.
+ */
+function cmdDock(port) {
+  const app = buildLinkApp(port);
+  pinDia();
+  if (httpsHandler() === LINK_BUNDLE_ID) {
+    console.log('default browser: already Dia Link');
+    return 0;
+  }
+  const swift = join(dirname(STATE), 'default-browser.swift');
+  writeFileSync(swift, defaultBrowserSwift(app));
+  console.log('default browser: macOS asks to confirm Dia Link, click "Use Dia Link"');
+  console.log(execFileSync('/usr/bin/swift', [swift], { encoding: 'utf8' }).trim());
   return 0;
 }
 
@@ -393,8 +520,9 @@ function usage() {
   chrome-agent-mcp               run the MCP server (stdio): chrome-devtools-mcp on Dia's debug port
   chrome-agent-mcp status        port, Dia, watcher, MCP registration
   chrome-agent-mcp dia --now     relaunch Dia with the debug port now (tabs are restored)
-  chrome-agent-mcp dia-watch     one watcher tick (launchd runs it every 10 s)
-  chrome-agent-mcp dock          Dock launcher "${LAUNCHER_NAME}": opens Dia with the port
+  chrome-agent-mcp dia-watch     one watcher tick (--loop: forever, every ${WATCH_SECONDS} s, as launchd runs it)
+  chrome-agent-mcp open [link]   open links in Dia, starting or relaunching it with the port first
+  chrome-agent-mcp dock          real Dia.app in the Dock, "${LINK_NAME}" as default browser
   chrome-agent-mcp install       watcher in launchd, "${MCP_NAME}" in ~/.pi/agent/mcp.json, the skill link
   chrome-agent-mcp uninstall     the reverse
 
@@ -411,7 +539,11 @@ const code = await (cmd === 'help' || cmd === '--help'
     : cmd === 'dia'
       ? cmdDia(port, { force: rest.includes('--now') })
       : cmd === 'dia-watch'
-        ? cmdDia(port, { force: false })
+        ? rest.includes('--loop')
+          ? cmdWatchLoop(port)
+          : cmdDia(port, { force: false })
+        : cmd === 'open'
+          ? cmdOpen(port, rest)
         : cmd === 'dock'
           ? cmdDock(port)
         : cmd === 'install'

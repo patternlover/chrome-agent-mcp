@@ -6,7 +6,7 @@ and one set of rules. It is one package with three parts:
 | part | what it does |
 | --- | --- |
 | the MCP server (`chrome-agent-mcp`, no arguments) | Google's [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp), pinned, attached to Dia's debug port with the flags in `lib/flags.mjs`, behind a guard (`lib/guard.mjs`) |
-| the watcher (`launchd`, every 10 s) | keeps Dia started with `--remote-debugging-port=9333` |
+| the watcher (`launchd`, every 2 s) and `Dia Link` (default browser) | keeps Dia started with `--remote-debugging-port=9333` |
 | the skill (`skills/dia-browser`) | the rules an agent follows when it acts in the human's browser |
 | the extension (`extension/`, optional) | puts each session's tabs into a tab group `[pi] <herdr tab name>`, collapsed when the session ends |
 
@@ -41,7 +41,7 @@ relaunches it with the port and the tabs come back.
 
 ## How the watcher decides
 
-Every 10 seconds, and at login:
+Every 2 seconds, in one process launchd keeps alive from login:
 
 - Dia not running: nothing. The watcher never opens the browser by itself.
 - Dia running with the port: nothing. Dia's own restarts (update, *Restart*) keep the flag.
@@ -53,9 +53,22 @@ Every 10 seconds, and at login:
 - Two relaunches in five minutes that did not keep the port: stop and log.
 
 Measured: Dia opened without the flag came back with the port in 9 s, tabs restored, the
-frontmost app unchanged. The Dock launcher (`chrome-agent-mcp dock`) avoids even that restart
-when Dia is opened from the Dock or Spotlight; a link opened while Dia is closed, or Dia's own
-login item, still goes through the watcher.
+frontmost app unchanged.
+
+## Dock and links: one Dia, its own icon
+
+macOS cannot add a flag to an app opened from the Dock or from a link, so `chrome-agent-mcp dock`
+sets things up like this (measured 2026-12-11):
+
+- The Dock holds the real `/Applications/Dia.app`: Dia's icon, one tile, no second icon for a
+  launcher. Opened from there while closed, Dia starts without the port and the watcher
+  relaunches it within ~2 s.
+- `~/Applications/Dia Link.app` is the default browser: an invisible applet (no Dock icon) for
+  `http`, `https` and HTML files. Dia with the port: the link goes straight to it. Dia closed: it
+  starts Dia with the port, waits for it, then opens the link. Dia without the port (any age):
+  it relaunches Dia with the port first, so a link never lands in a Dia the agent cannot see.
+- Setting the default browser may show a macOS confirmation once. Dia itself may then suggest
+  becoming the default again: answering yes undoes this, links would skip the port.
 
 ## Tab groups per session
 
@@ -119,8 +132,9 @@ dialog. The port listens on `127.0.0.1` only, so nothing outside the Mac reaches
 | `chrome-agent-mcp` | the MCP server (stdio) |
 | `chrome-agent-mcp status` | port, Dia and its flag, watcher, MCP registration |
 | `chrome-agent-mcp dia --now` | relaunch Dia with the port now |
-| `chrome-agent-mcp dia-watch` | one watcher tick (what launchd runs) |
-| `chrome-agent-mcp dock` | builds `~/Applications/Dia Debug.app` (Dia's icon) and pins it in the Dock: opens Dia with the port, or only brings it forward when it already runs |
+| `chrome-agent-mcp dia-watch [--loop]` | one watcher tick; `--loop` is what launchd runs |
+| `chrome-agent-mcp open [link…]` | what Dia Link runs: open the links in Dia, starting or relaunching it with the port first |
+| `chrome-agent-mcp dock` | the real Dia.app in the Dock (replaces the old `Dia Debug` launcher), `Dia Link.app` built and set as default browser |
 | `chrome-agent-mcp install` / `uninstall` | watcher, MCP entry, skill link |
 
 Log: `~/Library/Logs/chrome-agent-mcp.log`. Port: `CHROME_AGENT_MCP_PORT` (default 9333, not the usual 9222: generic malware scans that one).

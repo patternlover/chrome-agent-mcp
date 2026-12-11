@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { DIA_BINARY, decide, etimeSeconds, findDia, hasPortFlag, launchdPlist, openArgs } from '../lib/dia.mjs';
+import { DIA_BINARY, decide, etimeSeconds, findDia, hasPortFlag, launchdPlist, openArgs, openPlan } from '../lib/dia.mjs';
 
 test('etime in every ps format', () => {
   assert.equal(etimeSeconds('00:05'), 5);
@@ -54,9 +54,17 @@ test('open keeps Dia behind unless it was in front', () => {
   assert.equal(openArgs({ port: 9222, wasFront: true })[0], '-b');
 });
 
-test('launchd job runs the watcher at load and every 10 s', () => {
+test('launchd job keeps the watcher loop alive', () => {
   const xml = launchdPlist({ label: 'l', node: '/n', bin: '/b', logFile: '/log' });
-  assert.match(xml, /<string>dia-watch<\/string>/);
+  assert.match(xml, /<string>dia-watch<\/string><string>--loop<\/string>/);
   assert.match(xml, /<key>RunAtLoad<\/key><true\/>/);
-  assert.match(xml, /<integer>10<\/integer>/);
+  assert.match(xml, /<key>KeepAlive<\/key><true\/>/);
+  assert.doesNotMatch(xml, /StartInterval/);
+});
+
+test('a link never lands in a Dia without the port', () => {
+  assert.equal(openPlan({ dia: null, port: 9333 }), 'start');
+  assert.equal(openPlan({ dia: { pid: 1, seconds: 9999, command: `${DIA_BINARY} --remote-debugging-port=9333` }, port: 9333 }), 'open');
+  assert.equal(openPlan({ dia: { pid: 1, seconds: 9999, command: DIA_BINARY }, port: 9333 }), 'relaunch');
+  assert.equal(openPlan({ dia: { pid: 1, seconds: 5, command: `${DIA_BINARY} --remote-debugging-port=9222` }, port: 9333 }), 'relaunch');
 });

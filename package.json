@@ -1,6 +1,6 @@
 {
   "name": "chrome-agent-mcp",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "description": "Agents in the browser you are using (Dia): chrome-devtools-mcp on its debug port, no consent dialog, no focus theft, one set of rules",
   "type": "module",
   "bin": {

@@ -7,7 +7,8 @@ description: Use whenever a task needs Edoardo's real browser, Dia — a page he
 
 One entity owns the agent-browser contract: the repo `~/dev/chrome-agent-mcp`. It runs Google's
 `chrome-devtools-mcp` (pinned) attached to Dia's debug port `127.0.0.1:9333`, and a launchd
-watcher keeps Dia started with that port. Verified on this Mac 2026-12-10 (Dia 1.60.1,
+watcher keeps Dia started with that port. The Dock holds the real Dia.app; links from any app go
+through `Dia Link.app`, the default browser, which starts or relaunches Dia with the port first. Verified on this Mac 2026-12-10 (Dia 1.60.1,
 Chromium 158): no consent dialog, all tabs visible, new tabs stay in the background, the
 window does not come forward.
 
