@@ -14,7 +14,8 @@ import { mcpArgs, resolvePort } from '../lib/flags.mjs';
 import { guardLine } from '../lib/guard.mjs';
 import { LINK_BUNDLE_ID, LINK_NAME, OLD_LAUNCHER_NAME, defaultBrowserSwift, dockTileXml, dockUrl, linkPlistCommands, linkScript } from '../lib/dock.mjs';
 import { GROUP_COLOR, groupTitle, newPageRequest, newPageTargets, responseTo, sessionLabel, withWarning } from '../lib/groups.mjs';
-import { callExtension, extensionId, listTargets } from '../lib/cdp.mjs';
+import { callExtension, extensionId, listTargets, pageTabs, reopenTabs } from '../lib/cdp.mjs';
+import { planRestore, settled } from '../lib/restore.mjs';
 
 const require = createRequire(import.meta.url);
 const HOME = homedir();
@@ -148,11 +149,66 @@ async function cmdDia(port, { force }) {
   return (await relaunch(dia, port)) ? 0 : 1;
 }
 
+const SNAPSHOT = join(dirname(STATE), 'tabs-snapshot.json');
+const SNAPSHOT_EVERY_TICKS = 5; // 10 s
+
+function readSnapshot() {
+  try {
+    return JSON.parse(readFileSync(SNAPSHOT, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function writeSnapshot(pid, tabs) {
+  mkdirSync(dirname(SNAPSHOT), { recursive: true });
+  writeFileSync(`${SNAPSHOT}.tmp`, JSON.stringify({ pid, at: stamp(), tabs }));
+  execFileSync('mv', [`${SNAPSHOT}.tmp`, SNAPSHOT]);
+}
+
+/** Wait until Dia stops restoring by itself (page count stable for 2 s, at most 45 s). */
+async function waitRestoreSettled(port) {
+  const counts = [];
+  for (let i = 0; i < 90 && !settled(counts); i++) {
+    counts.push((await listTargets(port).catch(() => [])).filter((t) => t.type === 'page').length);
+    await sleep(500);
+  }
+  return counts.at(-1) ?? 0;
+}
+
+/**
+ * Tabs: a snapshot every 10 s while the same Dia runs. A new Dia process (Dock, link, relaunch,
+ * update, quit and reopen): once Dia has restored what it restores, reopen the rest of the
+ * snapshot, then start snapshotting the new process. The snapshot is never overwritten by a
+ * Dia that has not been restored yet.
+ */
+async function tabsTick(port, tick) {
+  const dia = currentDia();
+  if (!dia || !hasPortFlag(dia.command, port) || !(await version(port))) return;
+  const snap = readSnapshot();
+  if (snap && snap.pid !== dia.pid && snap.tabs?.length) {
+    const count = await waitRestoreSettled(port);
+    const plan = planRestore(snap.tabs, await pageTabs(port));
+    if (plan.length) {
+      log(`restore: Dia (pid ${dia.pid}) came back with ${count} tabs, ${plan.length} missing from the snapshot of ${snap.at}: reopening`);
+      const opened = await reopenTabs(port, plan);
+      const file = join(dirname(STATE), `tabs-reopened-${Date.now()}.txt`);
+      writeFileSync(file, plan.map((p) => `${p.sameWindow ? 'window' : p.via ? 'profile' : 'default'}\t${p.title}\t${p.url}`).join('\n') + '\n');
+      log(`restore: ${opened}/${plan.length} reopened, list in ${file}`);
+      await sleep(2000);
+    } else log(`restore: Dia (pid ${dia.pid}) came back with every tab (${count})`);
+    writeSnapshot(dia.pid, await pageTabs(port));
+    return;
+  }
+  if (!snap || tick % SNAPSHOT_EVERY_TICKS === 0) writeSnapshot(dia.pid, await pageTabs(port));
+}
+
 /** The watcher as one long process (launchd KeepAlive): a tick every WATCH_SECONDS. */
 async function cmdWatchLoop(port) {
-  for (;;) {
+  for (let tick = 0; ; tick++) {
     try {
       await cmdDia(port, { force: false });
+      await tabsTick(port, tick);
     } catch (e) {
       log(`watch: ${e.message}`);
     }

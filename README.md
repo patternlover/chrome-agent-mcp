@@ -55,6 +55,23 @@ Every 2 seconds, in one process launchd keeps alive from login:
 Measured: Dia opened without the flag came back with the port in 9 s, tabs restored, the
 frontmost app unchanged.
 
+## Tabs come back, all of them
+
+Dia's own session restore is not complete: 53 tabs before a restart, 38 or 36 after (measured
+2026-12-10 and 2026-12-11), mostly from the second profile. So the watcher does it too:
+
+- Every 10 s, while the same Dia runs, it saves the open tabs with their profile and window in
+  `~/.local/state/chrome-agent-mcp/tabs-snapshot.json`.
+- When a new Dia process appears (Dock, link, relaunch, update, quit and reopen) it waits for
+  Dia's restore to settle, then reopens what is missing, web pages only. Each tab is opened
+  from a page already in its window (`window.open` with a user gesture), so it lands in the
+  right profile and window: CDP's `Target.createTarget` cannot address a Dia profile. If no page
+  of that window or profile answers, it opens in the default profile.
+- What it reopened is listed in `tabs-reopened-<timestamp>.txt`, next to the snapshot. Spaces,
+  pinned tabs and folders are Dia's: a reopened tab lands at the end of its window.
+- Measured 2026-12-11: quit, reopened from the Dock without the port, back with the port and
+  52 of 52 tabs, both profiles, in 5 s.
+
 ## Dock and links: one Dia, its own icon
 
 macOS cannot add a flag to an app opened from the Dock or from a link, so `chrome-agent-mcp dock`
