@@ -114,6 +114,14 @@ banner — and groups it. The title is `[pi] ` + the herdr tab label of the sess
 name outside herdr), the color always grey, Dia's default. When pi closes the session's stdin the
 wrapper calls `piCollapse(title)`: the tabs stay, the group folds.
 
+**Collapsed at the end of every turn.** The MCP server sees only the end of the session, not
+the end of a turn, so `chrome-agent-mcp collapse` does the same `piCollapse` on demand (same
+title, computed from the same `HERDR_TAB_ID`/cwd). Pi runs it from the extension
+`dia-tab-group` of ambient-harness at `agent_settled`, only in turns that called
+`mcp__browser__*`; the next `new_page` expands the group again. The agent must not close its
+own tabs at the end: Chromium deletes a group when its last tab closes, which is how the group
+kept disappearing (2026-12-11: a session closed its two tabs at the end, the group was gone).
+
 **Grouped at birth (0.3.0).** No API creates a tab inside a group: CDP has no group option and
 `chrome.tabs.create` rejects `groupId` ("Unexpected property: 'groupId'", measured in Dia
 2026-12-10; a tab opened next to, or from, a grouped tab is not added to the group either). So

@@ -31,9 +31,13 @@ headers are redacted, uploads only from `~/Downloads`, `~/dev` and the temp dir.
 2. Otherwise open your own with `new_page` and keep working in it with `navigate_page`: one tab
    per site, never a copy per step.
 3. Pass `pageId` on every call. Never close, reload or navigate a tab you did not open unless
-   he asked for that tab. Close your own tabs when the task is done.
+   he asked for that tab. **Do not close your own tabs at the end**: they stay in the session's
+   group so Edoardo can look at what you did, and closing the last one deletes the group. Close
+   one only if it is a blank or duplicate you opened by mistake, or he asks.
 4. The tabs you open are born in the tab group `[pi] <herdr tab name>` (by code, through the
-   `pi tab groups` extension); at the end of the session the group is collapsed, not closed.
+   `pi tab groups` extension); at the end of every turn the group is collapsed, not closed
+   (pi extension `dia-tab-group` runs `chrome-agent-mcp collapse`), and the next `new_page`
+   opens it again.
    A tab in **another** `[pi] …` group belongs to another session: do not touch it.
    If a `new_page` response carries `WARNING: the tab is NOT in this session's group`, stop and
    tell Edoardo with the error text: do not keep working in an ungrouped tab without saying so.

@@ -497,6 +497,36 @@ function cmdDock(port) {
   return 0;
 }
 
+/** `[pi] <herdr tab label>` of the session this process belongs to (the folder name outside herdr). */
+function sessionGroupLabel() {
+  let herdrTab = '';
+  if (process.env.HERDR_TAB_ID) {
+    try {
+      herdrTab = execFileSync(process.env.HERDR_BIN_PATH || 'herdr', ['tab', 'get', process.env.HERDR_TAB_ID], { encoding: 'utf8', timeout: 2000 });
+    } catch {
+      /* herdr not reachable: the folder name */
+    }
+  }
+  return sessionLabel({ env: process.env, cwd: process.cwd(), herdrTab });
+}
+
+/**
+ * Collapse this session's tab group now. Pi calls it at the end of every turn (extension
+ * dia-tab-group in ambient-harness): the MCP server cannot see turns, only the end of the session.
+ * Nothing to do (no port, no extension, no group) is not an error.
+ */
+async function cmdCollapse(port) {
+  const title = groupTitle(sessionGroupLabel());
+  const extId = await extensionId(port).catch(() => null);
+  if (!extId) {
+    console.log(`collapse ${title}: no Dia on port ${port} or no "pi tab groups" extension`);
+    return 0;
+  }
+  const r = await callExtension(port, { extId, expression: `piCollapse(${JSON.stringify(title)})` });
+  console.log(`collapse ${title}: ${r?.collapsed ?? 0} group(s)`);
+  return 0;
+}
+
 function cmdMcp(port, rest) {
   const pkgPath = require.resolve('chrome-devtools-mcp/package.json');
   const pkg = require(pkgPath);
@@ -519,17 +549,7 @@ function cmdMcp(port, rest) {
   const pending = new Map(); // new_page request id -> targets before it
   let grouping = Promise.resolve(); // groups in order; the final collapse waits for them
   let extId;
-  const label = () => {
-    let herdrTab = '';
-    if (process.env.HERDR_TAB_ID) {
-      try {
-        herdrTab = execFileSync(process.env.HERDR_BIN_PATH || 'herdr', ['tab', 'get', process.env.HERDR_TAB_ID], { encoding: 'utf8', timeout: 2000 });
-      } catch {
-        /* herdr not reachable: the folder name */
-      }
-    }
-    return sessionLabel({ env: process.env, cwd: process.cwd(), herdrTab });
-  };
+  const label = sessionGroupLabel;
   // Returns the problems as text (empty when every new tab was grouped, or without the extension):
   // the caller appends them to the new_page response, so the agent sees a tab left out of the group.
   const group = async (before) => {
@@ -637,6 +657,7 @@ function usage() {
   chrome-agent-mcp status        port, Dia, watcher, MCP registration
   chrome-agent-mcp dia --now     relaunch Dia with the debug port now (tabs are restored)
   chrome-agent-mcp dia-watch     one watcher tick (--loop: forever, every ${WATCH_SECONDS} s, as launchd runs it)
+  chrome-agent-mcp collapse      collapse this session's tab group (pi runs it at the end of every turn)
   chrome-agent-mcp open [link]   open links in Dia, starting or relaunching it with the port first
   chrome-agent-mcp dock          real Dia.app in the Dock, "${LINK_NAME}" as default browser
   chrome-agent-mcp install       watcher in launchd, "${MCP_NAME}" in ~/.pi/agent/mcp.json, the skill link
@@ -660,6 +681,8 @@ const code = await (cmd === 'help' || cmd === '--help'
           : cmdDia(port, { force: false })
         : cmd === 'open'
           ? cmdOpen(port, rest)
+        : cmd === 'collapse'
+          ? cmdCollapse(port)
         : cmd === 'dock'
           ? cmdDock(port)
         : cmd === 'install'
