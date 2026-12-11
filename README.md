@@ -60,10 +60,11 @@ frontmost app unchanged.
 macOS cannot add a flag to an app opened from the Dock or from a link, so `chrome-agent-mcp dock`
 sets things up like this (measured 2026-12-11):
 
-- The Dock holds the real `/Applications/Dia.app`: Dia's icon, one tile, no second icon for a
-  launcher. Opened from there while closed, Dia starts without the port and the watcher
-  relaunches it within ~2 s.
-- `~/Applications/Dia Link.app` is the default browser: an invisible applet (no Dock icon) for
+- The Dock holds `Dia Link.app` with Dia's icon, labelled "Dia" (Edoardo's choice, 2026-12-11):
+  a click starts Dia with the port, or brings it forward. While Dia runs, its own icon appears
+  too in the running-apps area of the Dock. Dia opened some other way while closed (Spotlight,
+  Finder) starts without the port and the watcher relaunches it within ~2 s.
+- `Dia Link.app` is also the default browser: an applet with no window or menu bar, for
   `http`, `https` and HTML files. Dia with the port: the link goes straight to it. Dia closed: it
   starts Dia with the port, waits for it, then opens the link. Dia without the port (any age):
   it relaunches Dia with the port first, so a link never lands in a Dia the agent cannot see.
@@ -134,7 +135,7 @@ dialog. The port listens on `127.0.0.1` only, so nothing outside the Mac reaches
 | `chrome-agent-mcp dia --now` | relaunch Dia with the port now |
 | `chrome-agent-mcp dia-watch [--loop]` | one watcher tick; `--loop` is what launchd runs |
 | `chrome-agent-mcp open [link…]` | what Dia Link runs: open the links in Dia, starting or relaunching it with the port first |
-| `chrome-agent-mcp dock` | the real Dia.app in the Dock (replaces the old `Dia Debug` launcher), `Dia Link.app` built and set as default browser |
+| `chrome-agent-mcp dock` | `Dia Link.app` (Dia icon, label "Dia") in the Dock in place of Dia.app or the old `Dia Debug`, and set as default browser |
 | `chrome-agent-mcp install` / `uninstall` | watcher, MCP entry, skill link |
 
 Log: `~/Library/Logs/chrome-agent-mcp.log`. Port: `CHROME_AGENT_MCP_PORT` (default 9333, not the usual 9222: generic malware scans that one).

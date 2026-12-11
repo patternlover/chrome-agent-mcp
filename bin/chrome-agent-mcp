@@ -297,7 +297,9 @@ function buildLinkApp(port) {
   const plist = join(app, 'Contents', 'Info.plist');
   for (const c of linkPlistCommands()) execFileSync('/usr/libexec/PlistBuddy', ['-c', c, plist]);
   rmSync(join(app, 'Contents', 'Resources', 'Assets.car'), { force: true });
-  execFileSync('cp', [`${DIA_APP}/Contents/Resources/AppIcon.icns`, join(app, 'Contents', 'Resources', 'applet.icns')]);
+  // An `on open` handler makes osacompile build a droplet: the icon is droplet.icns, not applet.icns.
+  const iconFile = execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleIconFile', plist], { encoding: 'utf8' }).trim();
+  execFileSync('cp', [`${DIA_APP}/Contents/Resources/AppIcon.icns`, join(app, 'Contents', 'Resources', `${iconFile}.icns`)]);
   execFileSync('codesign', ['--force', '--deep', '--sign', '-', app]);
   execFileSync('touch', [app]);
   execFileSync(LSREGISTER, ['-f', app]);
@@ -305,8 +307,11 @@ function buildLinkApp(port) {
   return app;
 }
 
-/** The real Dia.app in the Dock, in place of the old launcher; the old launcher deleted. */
-function pinDia() {
+/**
+ * Dia Link in the Dock with Dia's icon, labelled "Dia": a click opens Dia with the port (or
+ * brings it forward). It takes the place of Dia.app or of the old Dia Debug launcher.
+ */
+function pinLink(linkApp) {
   const oldApp = join(HOME, 'Applications', `${OLD_LAUNCHER_NAME}.app`);
   const tmp = join(dirname(STATE), 'dock.plist');
   execFileSync('defaults', ['export', 'com.apple.dock', tmp]);
@@ -324,34 +329,37 @@ function pinDia() {
       }
     }
   }
-  const oldAt = urls.indexOf(dockUrl(oldApp));
-  const diaAt = urls.indexOf(dockUrl(DIA_APP));
+  const linkAt = urls.indexOf(dockUrl(linkApp));
+  const others = urls.map((u, i) => ([dockUrl(oldApp), dockUrl(DIA_APP)].includes(u) ? i : -1)).filter((i) => i >= 0);
   let changed = false;
-  if (oldAt >= 0 && diaAt >= 0) {
-    pb(`Delete :persistent-apps:${oldAt}`);
-    changed = true;
-  } else if (oldAt >= 0) {
-    const t = `:persistent-apps:${oldAt}:tile-data`;
+  let append = false;
+  if (linkAt < 0 && others.length) {
+    const at = others.shift();
+    const t = `:persistent-apps:${at}:tile-data`;
     for (const c of [
       `Delete ${t}`,
       `Add ${t} dict`,
       `Add ${t}:file-data dict`,
-      `Add ${t}:file-data:_CFURLString string ${dockUrl(DIA_APP)}`,
+      `Add ${t}:file-data:_CFURLString string ${dockUrl(linkApp)}`,
       `Add ${t}:file-data:_CFURLStringType integer 15`,
       `Add ${t}:file-label string Dia`,
       `Add ${t}:file-type integer 41`,
-      `Add ${t}:bundle-identifier string ${DIA_BUNDLE}`,
+      `Add ${t}:bundle-identifier string ${LINK_BUNDLE_ID}`,
     ])
       pb(c);
     changed = true;
+  } else if (linkAt < 0) append = true;
+  for (const i of others.sort((x, y) => y - x)) {
+    pb(`Delete :persistent-apps:${i}`);
+    changed = true;
   }
   if (changed) execFileSync('defaults', ['import', 'com.apple.dock', tmp]);
-  else if (diaAt < 0) execFileSync('defaults', ['write', 'com.apple.dock', 'persistent-apps', '-array-add', dockTileXml(DIA_APP, 'Dia')]);
+  if (append) execFileSync('defaults', ['write', 'com.apple.dock', 'persistent-apps', '-array-add', dockTileXml(linkApp, 'Dia')]);
   rmSync(tmp, { force: true });
-  if (changed || diaAt < 0) {
+  if (changed || append) {
     execFileSync('killall', ['Dock']);
-    console.log('dock: Dia.app pinned (the Dock restarted)');
-  } else console.log('dock: Dia.app already pinned');
+    console.log(`dock: ${LINK_NAME} pinned as "Dia" (the Dock restarted)`);
+  } else console.log(`dock: ${LINK_NAME} already pinned`);
   if (existsSync(oldApp)) {
     try {
       execFileSync(LSREGISTER, ['-u', oldApp]);
@@ -364,12 +372,12 @@ function pinDia() {
 }
 
 /**
- * Dock and links: the real Dia.app in the Dock, Dia Link.app as default browser (macOS asks
+ * Dock and links: Dia Link.app in the Dock (Dia's icon) and as default browser (macOS asks
  * Edoardo to confirm, once). Idempotent.
  */
 function cmdDock(port) {
   const app = buildLinkApp(port);
-  pinDia();
+  pinLink(app);
   if (httpsHandler() === LINK_BUNDLE_ID) {
     console.log('default browser: already Dia Link');
     return 0;
@@ -522,7 +530,7 @@ function usage() {
   chrome-agent-mcp dia --now     relaunch Dia with the debug port now (tabs are restored)
   chrome-agent-mcp dia-watch     one watcher tick (--loop: forever, every ${WATCH_SECONDS} s, as launchd runs it)
   chrome-agent-mcp open [link]   open links in Dia, starting or relaunching it with the port first
-  chrome-agent-mcp dock          real Dia.app in the Dock, "${LINK_NAME}" as default browser
+  chrome-agent-mcp dock          "${LINK_NAME}" in the Dock (Dia icon) and as default browser
   chrome-agent-mcp install       watcher in launchd, "${MCP_NAME}" in ~/.pi/agent/mcp.json, the skill link
   chrome-agent-mcp uninstall     the reverse
 
