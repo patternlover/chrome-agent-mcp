@@ -14,8 +14,8 @@ import { mcpArgs, resolvePort } from '../lib/flags.mjs';
 import { guardLine } from '../lib/guard.mjs';
 import { LINK_BUNDLE_ID, LINK_NAME, OLD_LAUNCHER_NAME, defaultBrowserSwift, dockTileXml, dockUrl, linkPlistCommands, linkScript } from '../lib/dock.mjs';
 import { GROUP_COLOR, groupTitle, newPageRequest, newPageTargets, responseTo, sessionLabel, withWarning } from '../lib/groups.mjs';
-import { callExtension, extensionId, listTargets, pageTabs, reopenTabs } from '../lib/cdp.mjs';
-import { planRestore, settled } from '../lib/restore.mjs';
+import { callExtension, extensionId, listTargets } from '../lib/cdp.mjs';
+import { DUMP_SCRIPT, parseDump, planRestore, reopenScript, settled, tabCount } from '../lib/restore.mjs';
 
 const require = createRequire(import.meta.url);
 const HOME = homedir();
@@ -62,7 +62,7 @@ function readState() {
   try {
     return JSON.parse(readFileSync(STATE, 'utf8'));
   } catch {
-    return { triedPids: [], relaunches: [], warnedPids: [] };
+    return { triedPids: [], failedRelaunches: [], warnedPids: [] };
   }
 }
 
@@ -70,53 +70,68 @@ function writeState(state) {
   mkdirSync(dirname(STATE), { recursive: true });
   state.triedPids = state.triedPids.slice(-20);
   state.warnedPids = state.warnedPids.slice(-20);
-  state.relaunches = state.relaunches.filter((t) => Date.now() - t < 3600_000);
+  state.failedRelaunches = (state.failedRelaunches ?? []).filter((t) => Date.now() - t < 3600_000);
+  delete state.relaunches; // older format
   writeFileSync(STATE, JSON.stringify(state));
 }
 
-/** SIGTERM is Chromium's graceful quit: the session is saved and the tabs come back. */
-async function relaunch(dia, port) {
-  const wasFront = frontIsDia();
-  // Dia restores its tabs, but on 2026-12-10 a relaunch came back with 38 of 53: keep the list,
-  // when the running Dia has a debug port to read it from.
-  const oldPort = dia.command.match(/--remote-debugging-port=(\d+)/)?.[1];
-  if (oldPort) {
-    try {
-      const pages = (await listTargets(Number(oldPort))).filter((t) => t.type === 'page');
-      const file = join(dirname(STATE), `tabs-before-relaunch-${Date.now()}.txt`);
-      mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(file, pages.map((t) => `${t.title}\t${t.url}`).join('\n') + '\n');
-      log(`${pages.length} tabs saved in ${file}`);
-    } catch {
-      /* best effort */
-    }
+/** SIGTERM is Chromium's graceful quit: the session is saved. True when the process is gone. */
+async function quitDia(pid) {
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {
+    return true;
   }
-  process.kill(dia.pid, 'SIGTERM');
   for (let i = 0; i < 40; i++) {
     try {
-      process.kill(dia.pid, 0);
+      process.kill(pid, 0);
     } catch {
-      break;
-    }
-    await sleep(500);
-  }
-  try {
-    process.kill(dia.pid, 0);
-    log(`ERROR: Dia (pid ${dia.pid}) did not quit in 20 s, left as it is`);
-    return false;
-  } catch {
-    /* gone, as wanted */
-  }
-  await sleep(1000);
-  execFileSync('open', openArgs({ port, wasFront }));
-  for (let i = 0; i < 60; i++) {
-    if (await version(port)) {
-      log(`Dia relaunched with port ${port}`);
       return true;
     }
     await sleep(500);
   }
-  log(`ERROR: Dia relaunched but port ${port} does not answer`);
+  return false;
+}
+
+/**
+ * Quit Dia and open it with the port; the tabs are the watcher's restore job (tabsTick).
+ * Measured 2026-12-11: a Dia killed while still starting came back by itself, without the flag,
+ * before our `open`, and `open --args` on a running Dia only activates it. So after every step
+ * the running Dia is read again, and one without the flag is quit too (3 attempts).
+ */
+async function relaunch(dia, port) {
+  const wasFront = frontIsDia();
+  let target = dia;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (!(await quitDia(target.pid))) {
+      log(`ERROR: Dia (pid ${target.pid}) did not quit in 20 s, left as it is`);
+      return false;
+    }
+    await sleep(1000);
+    const back = currentDia();
+    if (back) {
+      if (hasPortFlag(back.command, port) && (await waitPort(port, 30))) {
+        log(`Dia relaunched with port ${port}`);
+        return true;
+      }
+      log(`Dia came back by itself (pid ${back.pid}) without port ${port}: quitting it too`);
+      target = back;
+      continue;
+    }
+    execFileSync('open', openArgs({ port, wasFront }));
+    if (await waitPort(port, 30)) {
+      log(`Dia relaunched with port ${port}`);
+      return true;
+    }
+    const now = currentDia();
+    if (!now || hasPortFlag(now.command, port)) {
+      log(`ERROR: Dia relaunched but port ${port} does not answer`);
+      return false;
+    }
+    log(`Dia (pid ${now.pid}) started without port ${port} (attempt ${attempt}), again`);
+    target = now;
+  }
+  log(`ERROR: Dia still without port ${port} after 3 attempts`);
   return false;
 }
 
@@ -124,11 +139,13 @@ async function relaunch(dia, port) {
 async function cmdDia(port, { force }) {
   const state = readState();
   const dia = currentDia();
-  const recent = state.relaunches.filter((t) => Date.now() - t < 300_000).length;
+  // Only relaunches that FAILED count: a working relaunch is never a reason to stop, because the
+  // stop leaves Dia without the port (2026-12-11: three good relaunches in a test blocked the 4th).
+  const recent = (state.failedRelaunches ?? []).filter((t) => Date.now() - t < 300_000).length;
   let verdict = decide({ dia, port, triedPids: new Set(state.triedPids), force });
-  // Two relaunches in five minutes that did not stick: stop, do not loop on the human's browser.
-  if (verdict.action === 'relaunch' && !force && recent >= 2) {
-    verdict = { action: 'warn', reason: `two relaunches in 5 min did not keep port ${port}; stopped. Run "chrome-agent-mcp dia --now"` };
+  // Three failed relaunches in five minutes: stop, do not loop on the human's browser.
+  if (verdict.action === 'relaunch' && !force && recent >= 3) {
+    verdict = { action: 'warn', reason: `three failed relaunches in 5 min; stopped. Run "chrome-agent-mcp dia --now"` };
   }
   if (verdict.action === 'warn') {
     if (!state.warnedPids.includes(dia.pid)) {
@@ -144,9 +161,12 @@ async function cmdDia(port, { force }) {
   }
   log(`relaunch: ${verdict.reason}`);
   state.triedPids.push(dia.pid);
-  state.relaunches.push(Date.now());
   writeState(state);
-  return (await relaunch(dia, port)) ? 0 : 1;
+  if (await relaunch(dia, port)) return 0;
+  const after = readState();
+  (after.failedRelaunches ??= []).push(Date.now());
+  writeState(after);
+  return 1;
 }
 
 const SNAPSHOT = join(dirname(STATE), 'tabs-snapshot.json');
@@ -160,47 +180,68 @@ function readSnapshot() {
   }
 }
 
-function writeSnapshot(pid, tabs) {
+function writeSnapshot(pid, dump) {
   mkdirSync(dirname(SNAPSHOT), { recursive: true });
-  writeFileSync(`${SNAPSHOT}.tmp`, JSON.stringify({ pid, at: stamp(), tabs }));
+  writeFileSync(`${SNAPSHOT}.tmp`, JSON.stringify({ pid, at: stamp(), ...dump }));
   execFileSync('mv', [`${SNAPSHOT}.tmp`, SNAPSHOT]);
 }
 
-/** Wait until Dia stops restoring by itself (page count stable for 2 s, at most 45 s). */
-async function waitRestoreSettled(port) {
+/** Dia's tabs from its AppleScript model (every tab, pinned and sleeping ones included). */
+function diaTabs() {
+  return parseDump(execFileSync('osascript', ['-e', DUMP_SCRIPT], { encoding: 'utf8', timeout: 15000 }));
+}
+
+/** Wait until Dia stops restoring by itself (tab count stable for 2 s, at most 60 s). */
+async function waitRestoreSettled() {
   const counts = [];
-  for (let i = 0; i < 90 && !settled(counts); i++) {
-    counts.push((await listTargets(port).catch(() => [])).filter((t) => t.type === 'page').length);
+  let dump = null;
+  for (let i = 0; i < 120 && !settled(counts); i++) {
+    try {
+      dump = diaTabs();
+      counts.push(tabCount(dump));
+    } catch {
+      counts.push(-1); // Dia not answering AppleScript yet
+    }
     await sleep(500);
   }
-  return counts.at(-1) ?? 0;
+  return dump;
 }
+
+let snapshotError = '';
 
 /**
  * Tabs: a snapshot every 10 s while the same Dia runs. A new Dia process (Dock, link, relaunch,
  * update, quit and reopen): once Dia has restored what it restores, reopen the rest of the
- * snapshot, then start snapshotting the new process. The snapshot is never overwritten by a
- * Dia that has not been restored yet.
+ * snapshot in the right profile, then snapshot the new process. The snapshot is never
+ * overwritten by a Dia that has not been restored yet.
  */
 async function tabsTick(port, tick) {
   const dia = currentDia();
-  if (!dia || !hasPortFlag(dia.command, port) || !(await version(port))) return;
+  if (!dia) return;
   const snap = readSnapshot();
-  if (snap && snap.pid !== dia.pid && snap.tabs?.length) {
-    const count = await waitRestoreSettled(port);
-    const plan = planRestore(snap.tabs, await pageTabs(port));
-    if (plan.length) {
-      log(`restore: Dia (pid ${dia.pid}) came back with ${count} tabs, ${plan.length} missing from the snapshot of ${snap.at}: reopening`);
-      const opened = await reopenTabs(port, plan);
-      const file = join(dirname(STATE), `tabs-reopened-${Date.now()}.txt`);
-      writeFileSync(file, plan.map((p) => `${p.sameWindow ? 'window' : p.via ? 'profile' : 'default'}\t${p.title}\t${p.url}`).join('\n') + '\n');
-      log(`restore: ${opened}/${plan.length} reopened, list in ${file}`);
-      await sleep(2000);
-    } else log(`restore: Dia (pid ${dia.pid}) came back with every tab (${count})`);
-    writeSnapshot(dia.pid, await pageTabs(port));
-    return;
+  try {
+    if (snap?.profiles && snap.pid !== dia.pid) {
+      const now = await waitRestoreSettled();
+      if (!now) throw new Error('Dia does not answer AppleScript');
+      const { plan, skipped } = planRestore(snap, now);
+      if (plan.length) {
+        log(`restore: Dia (pid ${dia.pid}) came back with ${tabCount(now)} tabs, ${plan.length} missing from the snapshot of ${snap.at}: reopening`);
+        const opened = Number(execFileSync('osascript', ['-e', reopenScript(plan)], { encoding: 'utf8', timeout: 60000 }).trim());
+        const file = join(dirname(STATE), `tabs-reopened-${Date.now()}.txt`);
+        writeFileSync(file, plan.map((p) => `${p.profile}\t${p.url}`).join('\n') + '\n');
+        log(`restore: ${opened}/${plan.length} reopened, list in ${file}`);
+      } else log(`restore: Dia (pid ${dia.pid}) came back with every tab (${tabCount(now)})`);
+      for (const s of skipped) log(`restore: no ${s.profile} window open, not reopened: ${s.url}`);
+      writeSnapshot(dia.pid, diaTabs());
+      return;
+    }
+    if (!snap?.profiles || snap.pid !== dia.pid || tick % SNAPSHOT_EVERY_TICKS === 0) writeSnapshot(dia.pid, diaTabs());
+    snapshotError = '';
+  } catch (e) {
+    const msg = String(e.message).split('\n')[0];
+    if (msg !== snapshotError) log(`tabs: ${msg}`); // once, not every 2 s
+    snapshotError = msg;
   }
-  if (!snap || tick % SNAPSHOT_EVERY_TICKS === 0) writeSnapshot(dia.pid, await pageTabs(port));
 }
 
 /** The watcher as one long process (launchd KeepAlive): a tick every WATCH_SECONDS. */
@@ -250,7 +291,6 @@ async function cmdOpen(port, targets) {
     log(`open: Dia (pid ${dia.pid}) without port ${port}, relaunching it before the link`);
     const state = readState();
     state.triedPids.push(dia.pid); // the watcher must not relaunch it a second time
-    state.relaunches.push(Date.now());
     writeState(state);
     await relaunch(dia, port);
   }

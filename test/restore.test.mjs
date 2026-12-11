@@ -1,58 +1,95 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
 
-import { isRestorable, matchBy, missingTabs, planRestore, settled } from '../lib/restore.mjs';
+import { DUMP_SCRIPT, isRestorable, parseDump, planRestore, reopenScript, settled, tabCount } from '../lib/restore.mjs';
 
-const tab = (url, ctx, win, targetId) => ({ url, title: url, ctx, win, targetId });
+const DUMP = [
+  'W\tWP\tPersonal',
+  'T\t1\tp-wa\thttps://web.whatsapp.com/',
+  'T\t0\tp-reddit\thttps://www.reddit.com/r/x/',
+  'T\t0\tp-new\tmissing value',
+  'W\tW1\tWork',
+  'T\t1\tw-ai\thttps://conversational.storeis.tech/c/new',
+  'T\t0\tw-gtm\thttps://tagmanager.google.com/',
+  'W\tW2\tWork',
+  'T\t1\tw-ai\thttps://conversational.storeis.tech/c/new',
+  'T\t0\tw-gtm\thttps://tagmanager.google.com/',
+  '',
+].join('\n');
 
-test('only web pages are restored', () => {
+test('the dump: tabs per profile, a tab shown by two windows of one profile counted once', () => {
+  const d = parseDump(DUMP);
+  assert.deepEqual(d.windows, [{ id: 'WP', profile: 'Personal' }, { id: 'W1', profile: 'Work' }, { id: 'W2', profile: 'Work' }]);
+  assert.equal(d.profiles.Personal.length, 3);
+  assert.equal(d.profiles.Work.length, 2);
+  assert.equal(d.profiles.Personal[0].pinned, true);
+  assert.equal(tabCount(d), 5);
+});
+
+test('only web pages are restorable', () => {
   assert.ok(isRestorable('https://a.com/'));
-  assert.ok(isRestorable('http://localhost:3000/'));
+  assert.ok(!isRestorable('missing value'));
   assert.ok(!isRestorable('chrome://start-page/x'));
-  assert.ok(!isRestorable('chrome-extension://id/popup.html'));
-  assert.ok(!isRestorable('about:blank'));
 });
 
-test('missing tabs count duplicates and skip what Dia restored', () => {
-  const before = [tab('https://a/'), tab('https://a/'), tab('https://b/'), tab('chrome://start-page/1')];
-  const now = [tab('https://a/')];
-  assert.deepEqual(missingTabs(before, now).map((t) => t.url), ['https://a/', 'https://b/']);
-  assert.deepEqual(missingTabs(before, [...now, tab('https://a/'), tab('https://b/')]), []);
+test('nothing reopens when Dia restored everything', () => {
+  const d = parseDump(DUMP);
+  assert.deepEqual(planRestore(d, d), { plan: [], skipped: [] });
 });
 
-test('old window and profile ids map to the new ones through the surviving tabs', () => {
-  const before = [tab('https://a/', 'P1', 1), tab('https://b/', 'P1', 1), tab('https://c/', 'P2', 2)];
-  const now = [tab('https://a/', 'X', 10), tab('https://b/', 'X', 10), tab('https://c/', 'Y', 20)];
-  assert.equal(matchBy(before, now, 'win').get(1), 10);
-  assert.equal(matchBy(before, now, 'ctx').get('P2'), 'Y');
+test('a pinned tab is never reopened, even when the port could not see it', () => {
+  const before = parseDump(DUMP);
+  const now = parseDump(DUMP.replace('T\t1\tp-wa\thttps://web.whatsapp.com/\n', ''));
+  assert.deepEqual(planRestore(before, now).plan, []);
 });
 
-test('a missing tab reopens from a page of its own window, else its profile, else default', () => {
-  const before = [
-    tab('https://work/', 'W', 1),
-    tab('https://lost-work/', 'W', 1),
-    tab('https://home/', 'H', 2),
-    tab('https://lost-home-window/', 'H', 3),
-    tab('https://lost-unknown/', 'Z', 4),
-  ];
-  const now = [tab('https://work/', 'w', 100, 't-work'), tab('https://home/', 'h', 200, 't-home')];
-  const plan = Object.fromEntries(planRestore(before, now).map((p) => [p.url, p]));
-  assert.equal(plan['https://lost-work/'].via, 't-work');
-  assert.equal(plan['https://lost-work/'].sameWindow, true);
-  assert.deepEqual(plan['https://lost-work/'].vias, ['t-work']);
-  assert.equal(plan['https://lost-home-window/'].via, 't-home'); // window 3 is gone: same profile
-  assert.equal(plan['https://lost-home-window/'].sameWindow, false);
-  assert.equal(plan['https://lost-unknown/'].via, null);
-  assert.equal(Object.keys(plan).length, 3);
+test('a pinned tab that navigated is not duplicated (2026-12-11: Pi-hole /admin/ vs /admin/login)', () => {
+  const before = parseDump('W\tWP\tPersonal\nT\t1\tp-ph\thttps://h:8443/admin/login\n');
+  const now = parseDump('W\tWP\tPersonal\nT\t1\tp-ph\thttps://h:8443/admin/\n');
+  assert.deepEqual(planRestore(before, now).plan, []);
 });
 
-test('nothing to do when Dia restored everything', () => {
-  const before = [tab('https://a/', 'W', 1)];
-  assert.deepEqual(planRestore(before, [tab('https://a/', 'w', 9, 't')]), []);
+test('a lost regular tab comes back in a window of its own profile', () => {
+  const before = parseDump(DUMP);
+  const now = parseDump(DUMP.replace('T\t0\tp-reddit\thttps://www.reddit.com/r/x/\n', ''));
+  assert.deepEqual(planRestore(before, now).plan, [{ profile: 'Personal', window: 'WP', url: 'https://www.reddit.com/r/x/' }]);
 });
 
-test('restore is settled when the page count stops moving', () => {
-  assert.equal(settled([1, 5, 20]), false);
-  assert.equal(settled([1, 5, 20, 36, 36, 36]), false);
-  assert.equal(settled([1, 5, 20, 36, 36, 36, 36]), true);
+test('a work tab never goes to the personal profile', () => {
+  const before = parseDump(DUMP);
+  const now = parseDump(DUMP.replaceAll('T\t0\tw-gtm\thttps://tagmanager.google.com/\n', ''));
+  const { plan } = planRestore(before, now);
+  assert.equal(plan.length, 1);
+  assert.equal(plan[0].profile, 'Work');
+  assert.ok(['W1', 'W2'].includes(plan[0].window));
+});
+
+test('same url still there under a new id: no duplicate', () => {
+  const before = parseDump(DUMP);
+  const now = parseDump(DUMP.replace('p-reddit', 'p-reddit-new-id'));
+  assert.deepEqual(planRestore(before, now).plan, []);
+});
+
+test('a profile with no window open now is skipped and reported, not moved elsewhere', () => {
+  const before = parseDump(DUMP);
+  const now = parseDump('W\tW1\tWork\nT\t1\tw-ai\thttps://conversational.storeis.tech/c/new\nT\t0\tw-gtm\thttps://tagmanager.google.com/\n');
+  const { plan, skipped } = planRestore(before, now);
+  assert.deepEqual(plan, []);
+  assert.deepEqual(skipped, [{ profile: 'Personal', url: 'https://www.reddit.com/r/x/' }]);
+});
+
+test('the AppleScripts compile', () => {
+  const reopen = reopenScript([{ profile: 'Work', window: 'W"1', url: 'https://a/?q="x"\\y' }]);
+  for (const src of [DUMP_SCRIPT, reopen]) execFileSync('osacompile', ['-o', '/dev/null', '-e', src]);
+});
+
+test('restore is settled when the tab count stops moving', () => {
+  assert.equal(settled([-1, 5, 20]), false);
+  assert.equal(settled([-1, 5, 95, 95, 95, 95]), true);
+});
+
+test('the dump script separates fields with a real tab, not the word "tab"', () => {
+  assert.match(DUMP_SCRIPT, /set TB to character id 9\ntell application "Dia"/);
+  assert.doesNotMatch(DUMP_SCRIPT, /& tab &/);
 });

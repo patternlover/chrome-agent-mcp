@@ -57,20 +57,32 @@ frontmost app unchanged.
 
 ## Tabs come back, all of them
 
-Dia's own session restore is not complete: 53 tabs before a restart, 38 or 36 after (measured
-2026-12-10 and 2026-12-11), mostly from the second profile. So the watcher does it too:
+Dia's own session restore has lost tabs (53 before a restart, 36 after, 2026-12-11), so the
+watcher keeps a copy and reopens what is missing.
 
-- Every 10 s, while the same Dia runs, it saves the open tabs with their profile and window in
-  `~/.local/state/chrome-agent-mcp/tabs-snapshot.json`.
-- When a new Dia process appears (Dock, link, relaunch, update, quit and reopen) it waits for
-  Dia's restore to settle, then reopens what is missing, web pages only. Each tab is opened
-  from a page already in its window (`window.open` with a user gesture), so it lands in the
-  right profile and window: CDP's `Target.createTarget` cannot address a Dia profile. If no page
-  of that window or profile answers, it opens in the default profile.
-- What it reopened is listed in `tabs-reopened-<timestamp>.txt`, next to the snapshot. Spaces,
-  pinned tabs and folders are Dia's: a reopened tab lands at the end of its window.
-- Measured 2026-12-11: quit, reopened from the Dock without the port, back with the port and
-  52 of 52 tabs, both profiles, in 5 s.
+- The source is **Dia's AppleScript model** (`Dia.sdef`: windows, profiles, tabs with a stable
+  `id`, `URL`, `isPinned`), read in one bulk call (0.3 s). Not the debug port: the port lists
+  only loaded tabs, so pinned and sleeping tabs look missing there. Measured 2026-12-11: a
+  restore based on the port reopened ten pinned tabs as duplicates and put a Work tab in
+  Personal.
+- Tabs belong to a profile, not to a window (two Work windows list the same tabs). Every 10 s
+  the watcher saves them per profile in `~/.local/state/chrome-agent-mcp/tabs-snapshot.json`.
+- When a new Dia process appears it waits for Dia's restore to settle, then, per profile,
+  reopens the tabs whose id **and** URL are both gone, at the end of a window of that profile
+  (`make new tab`, Dia stays behind). Pinned tabs are never reopened. A profile with no window
+  open is skipped and logged, never moved to another profile. List in `tabs-reopened-<ts>.txt`.
+- Inside `tell application "Dia"` the word `tab` is Dia's tab class: the field separator is
+  `character id 9`, set outside the block.
+
+## The relaunch
+
+- A Dia killed while it is still starting can come back by itself without the flag, before
+  the watcher's `open`, and `open --args` on a running Dia only activates it. The relaunch reads
+  the running Dia after every step and quits one without the flag too (3 attempts). Measured
+  2026-12-11: `Dia came back by itself (pid …) without port 9333: quitting it too`, then the
+  port in 4 s, 95 of 95 tabs, same ids.
+- The anti-loop brake counts only **failed** relaunches (3 in 5 minutes). Counting the good
+  ones stopped a fourth relaunch during a test and left Dia without the port.
 
 ## Dock and links: one Dia, its own icon
 
