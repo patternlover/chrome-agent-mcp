@@ -179,6 +179,17 @@ async function cmdOpen(port, targets) {
     log(`open: Dia closed, starting it with port ${port}`);
     execFileSync('open', ['-b', DIA_BUNDLE, '--args', `--remote-debugging-port=${port}`]);
     if (!(await waitPort(port, 30))) log(`ERROR: Dia started but port ${port} does not answer`);
+    // The link waits for the session restore to settle: on 2026-12-11 a link opened as soon as
+    // the port answered came back with 36 of 53 tabs visible (cause not proven).
+    let last = -1;
+    let stable = 0;
+    for (let i = 0; i < 30 && stable < 4; i++) {
+      const n = (await listTargets(port).catch(() => [])).filter((t) => t.type === 'page').length;
+      stable = n === last ? stable + 1 : 0;
+      last = n;
+      await sleep(500);
+    }
+    log(`open: ${last} tabs after the restore, opening the link`);
   } else if (plan === 'relaunch') {
     log(`open: Dia (pid ${dia.pid}) without port ${port}, relaunching it before the link`);
     const state = readState();
